@@ -8,6 +8,8 @@ import {
   BROWSER_ENV,
   BROWSER_PROFILE_PREFIX,
   SHADOWBOT_CONSOLE_LOGIN_URL,
+  SHADOWBOT_REGISTER_BASE_URL,
+  SHADOWBOT_REGISTER_URL,
   SHADOWBOT_TOKEN_STORAGE_KEYS,
   browserLogin,
   chromiumBrowserCandidates,
@@ -15,8 +17,14 @@ import {
   findChromiumBrowser,
 } from "../src/browser-login.mjs"
 
-function createFakeRuntime({ storageSequence = [[""]], launchError = "", connectNullTimes = 0 } = {}) {
-  const state = { launches: [], closeCount: 0, expressions: [], connectCount: 0 }
+function createFakeRuntime({
+  storageSequence = [[""]],
+  launchError = "",
+  connectNullTimes = 0,
+  registerEntryResult = "present",
+  cookieTokens = [],
+} = {}) {
+  const state = { launches: [], closeCount: 0, expressions: [], connectCount: 0, cookieQueries: 0 }
   return {
     state,
     async launch({ executablePath, profileDirectory, url }) {
@@ -37,7 +45,12 @@ function createFakeRuntime({ storageSequence = [[""]], launchError = "", connect
       return {
         async evaluate(expression) {
           state.expressions.push(expression)
+          if (expression.includes("xybot-sso-login")) return registerEntryResult
           return JSON.stringify(storedValues)
+        },
+        async cookies() {
+          state.cookieQueries += 1
+          return cookieTokens
         },
         async close() {},
       }
@@ -67,8 +80,9 @@ test("browserLogin 用临时 profile 打开登录页，读到 token 后校验并
   assert.ok(basename(runtime.state.launches[0].profileDirectory).startsWith(BROWSER_PROFILE_PREFIX))
   assert.equal(runtime.state.closeCount, 1)
   assert.equal(existsSync(runtime.state.launches[0].profileDirectory), false)
+  const tokenExpression = runtime.state.expressions.find((expression) => expression.includes("localStorage.getItem"))
   for (const storageKey of SHADOWBOT_TOKEN_STORAGE_KEYS) {
-    assert.match(runtime.state.expressions[0], new RegExp(`"${storageKey}"`, "u"))
+    assert.match(tokenExpression, new RegExp(`"${storageKey}"`, "u"))
   }
 })
 
@@ -192,6 +206,55 @@ test("浏览器登录被取消时返回结构化失败且不启动浏览器", as
   assert.equal(result.type, "failed")
   assert.match(result.error, /已取消/u)
   assert.equal(runtime.state.launches.length, 0)
+})
+
+test("登录卡片没有注册入口时自动补出注册链接，并带出警告", async () => {
+  const runtime = createFakeRuntime({ storageSequence: [["fake-console-token-0007"]], registerEntryResult: "injected" })
+  const result = await browserLogin({ runtime, findBrowserImpl: async () => "/fake/chrome" })
+  assert.equal(result.type, "success")
+  const registerExpressions = runtime.state.expressions.filter((expression) => expression.includes("xybot-sso-login"))
+  assert.ok(registerExpressions.length > 0)
+  assert.match(registerExpressions[0], /xybot-sso-login-logon/u)
+  assert.match(registerExpressions[0], /还没账号/u)
+  assert.match(registerExpressions[0], /www\.yingdao\.com\/register/u)
+  assert.match(registerExpressions[0], /url_name/u)
+  assert.ok(result.warnings.some((warningText) => warningText.includes(SHADOWBOT_REGISTER_BASE_URL)))
+})
+
+test("登录卡片本来就有注册入口时不再插一次，也不产生警告", async () => {
+  const runtime = createFakeRuntime({ storageSequence: [["fake-console-token-0008"]], registerEntryResult: "present" })
+  const result = await browserLogin({ runtime, findBrowserImpl: async () => "/fake/chrome" })
+  assert.equal(result.type, "success")
+  assert.equal(result.warnings, undefined)
+})
+
+test("本地存储没有 token 时回落到 cookie 里的 token", async () => {
+  const runtime = createFakeRuntime({
+    storageSequence: [[""]],
+    cookieTokens: [
+      { name: "umi_locale", value: "zh-CN" },
+      { name: "token", value: "fake-cookie-token-0009" },
+    ],
+  })
+  const verifiedTokens = []
+  const result = await browserLogin({
+    runtime,
+    findBrowserImpl: async () => "/fake/chrome",
+    verifyToken: async (token) => {
+      verifiedTokens.push(token)
+      return { ok: true }
+    },
+  })
+  assert.equal(result.type, "success")
+  assert.equal(result.access, "fake-cookie-token-0009")
+  assert.deepEqual(verifiedTokens, ["fake-cookie-token-0009"])
+  assert.ok(runtime.state.cookieQueries > 0)
+})
+
+test("注册链接指向官网注册页并带 url_name 回跳参数", () => {
+  assert.equal(SHADOWBOT_REGISTER_BASE_URL, "https://www.yingdao.com/register")
+  assert.match(SHADOWBOT_REGISTER_URL, /^https:\/\/www\.yingdao\.com\/register\?url_name=/u)
+  assert.ok(SHADOWBOT_REGISTER_URL.includes(encodeURIComponent(SHADOWBOT_CONSOLE_LOGIN_URL)))
 })
 
 test("启动阶段取消会关闭子进程，不泄漏 Chromium", async (testContext) => {

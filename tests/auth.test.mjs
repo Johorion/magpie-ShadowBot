@@ -760,11 +760,59 @@ test("未知模型返回 404 model_not_found，未知路径返回 501", async ()
   assert.equal(unknownModelResponse.status, 404)
   const unknownModelBody = await unknownModelResponse.json()
   assert.equal(unknownModelBody.error.code, "model_not_found")
+  assert.match(unknownModelBody.error.message, /deepseek-v4\.1-flash/u)
 
   const unknownPathResponse = await loader.fetch("https://placeholder.invalid/v1/other", { method: "GET" })
   assert.equal(unknownPathResponse.status, 501)
   const unknownPathBody = await unknownPathResponse.json()
   assert.equal(unknownPathBody.error.code, "not_implemented")
+})
+
+test("带括号的显示名与中文模型名也能落到正确的云端模型", async () => {
+  const recorder = createRecorder(completionsPayload("deepseek-v4.1-flash-1017"))
+  const cloudHooks = await ShadowBotPlugin({}, { fetchImpl: recorder.fetchImpl })
+  const loader = await cloudHooks.auth.loader(async () => ({ access: "token-value" }))
+
+  for (const requestedModel of [
+    "DeepSeek V4.1 Flash 1017（经典）",
+    "deepseek-v4.1-flash-1017（经典）",
+    "shadowbot/DeepSeek V4.1 Flash 1017（经典）",
+  ]) {
+    recorder.calls.length = 0
+    const response = await loader.fetch("https://placeholder.invalid/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: requestedModel, messages: [{ role: "user", content: "你好" }] }),
+    })
+    assert.equal(response.status, 200, requestedModel)
+    assert.equal(recorder.calls.length, 1, requestedModel)
+    assert.match(recorder.calls[0].requestUrl, /\/api\/v1\/ai\/chat$/u, requestedModel)
+    const requestBody = JSON.parse(recorder.calls[0].requestInit.body)
+    assert.equal(requestBody.roleCode, "copilot", requestedModel)
+    assert.equal(Object.hasOwn(requestBody, "model"), false, requestedModel)
+  }
+
+  recorder.calls.length = 0
+  const magicResponse = await loader.fetch("https://placeholder.invalid/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "影刀指令助手（100 次额度）", messages: [{ role: "user", content: "你好" }] }),
+  })
+  assert.equal(magicResponse.status, 200)
+  assert.equal(JSON.parse(recorder.calls[0].requestInit.body).roleCode, "magic-block")
+})
+
+test("models 接口只返回可用的 id，不带显示名", async () => {
+  const cloudHooks = await ShadowBotPlugin({}, { fetchImpl: createRecorder(completionsPayload()).fetchImpl })
+  const loader = await cloudHooks.auth.loader(async () => ({ access: "token-value" }))
+  const response = await loader.fetch("https://placeholder.invalid/v1/models", { method: "GET" })
+  const payload = await response.json()
+  assert.deepEqual(
+    payload.data.map((modelEntry) => modelEntry.id),
+    ["deepseek-v4.1-flash", "glm-5.3-flash", "gpt-6-luna", "gpt-6.1-sol", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017-magic"],
+  )
+  for (const modelEntry of payload.data) {
+    assert.equal(modelEntry.owned_by, "影刀 ShadowBot")
+    assert.equal(modelEntry.object, "model")
+  }
 })
 
 test("云端 HTTP 401 与响应体 code 401 都返回 401 sign_in_required", async () => {

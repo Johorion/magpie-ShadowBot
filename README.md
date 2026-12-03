@@ -38,7 +38,17 @@ ShadowBot 云端在服务端保留固定系统提示词。插件无法删除或�
 
 ### 浏览器登录
 
-点「浏览器登录」后，插件用本机 Chromium 内核浏览器打开 ShadowBot 客户端登录页 `https://rpa-client.yingdao.com/login`。你在窗口里手动登录，插件轮询页面 `localStorage` 的 `ACCESS_TOKEN`、`accessToken`、`access_token`、`token` 四个键，逐个校验，不会只取第一个非空值。读到 token 后用 `GET /api/v1/user/info/rich` 校验，不消耗聊天次数；网络或云端暂时失败会重试，不会把 token 永久判为无效。
+点「浏览器登录」后，插件用本机 Chromium 内核浏览器打开 ShadowBot 客户端登录页 `https://rpa-client.yingdao.com/login`。你在窗口里手动登录，插件轮询页面 `localStorage` 的 `ACCESS_TOKEN`、`accessToken`、`access_token`、`token` 四个键，逐个校验，不会只取第一个非空值；四个键都读不到时再读同源 cookie 里的 `token`、`ACCESS_TOKEN`、`accessToken`、`access_token`。读到 token 后用 `GET /api/v1/user/info/rich` 校验，不消耗聊天次数；网络或云端暂时失败会重试，不会把 token 永久判为无效。
+
+### 没有账号时怎么注册
+
+影刀客户端登录页本身不带注册入口，官方注册页是 `https://www.yingdao.com/register`。插件在登录页加载后自己把入口补上去：
+
+- 注入位置是登录卡片标题栏右侧的 `.xybot-sso-login-logon` 容器，也就是官方留白的那个位置；补出来的「还没账号？注册」用的是官方同一套 `.logon` 类名，颜色、字号与页面其他链接一致，不用手写样式值。
+- 点「注册」在同一个浏览器窗口里新开 `https://www.yingdao.com/register?url_name=<登录页地址>`，注册成功后会按 `url_name` 回到登录页，直接登录即可，插件继续轮询 token。
+- 注册页只需要昵称、Email、登录密码、手机号与短信验证码，注册完成会自动登录并写入 `token` cookie；插件用 cookie 兜底也能读到。
+- 页面本来就有注册入口时不重复插，重复执行也只会插一次。
+- 补出入口这件事实会在登录结果的 `warnings` 里带出来，不静默修改页面。
 
 - 支持的浏览器：Chrome、Edge、Chromium、Brave、Vivaldi、Opera，以及 360 极速/安全、QQ、搜狗、2345、猎豹、UC、夸克等 Windows 常见 Chromium 内核浏览器；macOS 与 Linux 走各自的常见安装路径。
 - 找不到浏览器时，用环境变量 `SHADOWBOT_BROWSER` 指向浏览器可执行文件。
@@ -84,6 +94,17 @@ ShadowBot 云端在服务端保留固定系统提示词。插件无法删除或�
 | `deepseek-v4.1-flash-1017-magic` | 影刀指令助手（100 次额度） | `/api/v1/ai/chat`，`roleCode: "magic-block"` |
 
 四个中转模型支持 `temperature`、工具调用与 `reasoning_effort` 档位；`gpt-6-luna` 支持关闭思考（`none`）。图片输入实测只有 `deepseek-v4.1-flash` 与 `glm-5.3-flash` 可用；两个 `gpt-` 模型经 `/api/rpa-ai` 中转不接受图片与 PDF 输入，能力位写成 `false`。两个 native 模型没有这些参数，能力位如实降级为 `temperature: false`、`toolcall: false`，也没有思考档位。
+
+### 请求里的 `model` 可以是 id、显示名或带 `provider/` 前缀
+
+云端只认真正的模型 id，但界面、`/v1/models` 与历史配置里出现的是显示名，例如 `DeepSeek V4.1 Flash 1017（经典）` 与 `影刀指令助手（100 次额度）`。这些名字带中文与全角括号，直接发给云端会 404。插件在 `loader` 里先把它们归一成 id 再发请求：
+
+- 直接用 id：`deepseek-v4.1-flash-1017`
+- 用显示名：`DeepSeek V4.1 Flash 1017（经典）`、`影刀指令助手（100 次额度）`
+- 用带前缀的显示名：`shadowbot/影刀指令助手（100 次额度）`
+- 括号写半角、空格缺省也认：`影刀指令助手(100次额度)`
+
+解析规则是去掉 `provider/` 前缀、全角/半角括号内容、空白与标点后比对，因此不会把未知模型错配给别人：真的不认识时仍然返回 `404 model_not_found`，并把可用的 6 个 id 一起列出来。`/v1/models` 只返回 id，不再返回显示名，避免调用方拿显示名当模型用。
 
 ## 安装
 

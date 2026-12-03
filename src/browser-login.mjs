@@ -6,7 +6,16 @@ import { join } from "node:path"
 import { isTokenShaped, normalizeShadowBotToken } from "./credential.mjs"
 
 export const SHADOWBOT_CONSOLE_LOGIN_URL = "https://rpa-client.yingdao.com/login"
+export const SHADOWBOT_REGISTER_BASE_URL = "https://www.yingdao.com/register"
+export const SHADOWBOT_REGISTER_URL = `${SHADOWBOT_REGISTER_BASE_URL}?url_name=${encodeURIComponent(SHADOWBOT_CONSOLE_LOGIN_URL)}`
 export const SHADOWBOT_TOKEN_STORAGE_KEYS = Object.freeze(["ACCESS_TOKEN", "accessToken", "access_token", "token"])
+export const SHADOWBOT_COOKIE_TOKEN_NAMES = Object.freeze(["token", "ACCESS_TOKEN", "accessToken", "access_token"])
+export const SHADOWBOT_COOKIE_ORIGINS = Object.freeze([
+  "https://www.yingdao.com",
+  "https://rpa-client.yingdao.com",
+  "https://yingdao.com",
+])
+export const REGISTER_LINK_ATTRIBUTE = "data-magpie-register"
 const BROWSER_LOGIN_TIMEOUT_MS = 5 * 60 * 1000
 const BROWSER_POLL_INTERVAL_MS = 1500
 const BROWSER_START_TIMEOUT_MS = 15 * 1000
@@ -23,7 +32,25 @@ const CONSOLE_TOKEN_EXPRESSION = [
   "}",
   "return JSON.stringify(values)",
   "})()",
-].join(" ")
+].join("; ")
+
+const REGISTER_ENTRY_EXPRESSION = [
+  "(() => {",
+  "const card = document.querySelector('.xybot-sso-login')",
+  "if (!card) return ''",
+  `if (card.querySelector('[${REGISTER_LINK_ATTRIBUTE}]')) return 'present'`,
+  "const host = card.querySelector('.xybot-sso-login-logon')",
+  "if (!host) return ''",
+  "const welcomeText = document.createTextNode('还没账号？')",
+  "const registerLink = document.createElement('span')",
+  "registerLink.className = 'logon'",
+  `registerLink.setAttribute('${REGISTER_LINK_ATTRIBUTE}', '1')`,
+  "registerLink.textContent = '注册'",
+  `registerLink.addEventListener('click', () => window.open(${JSON.stringify(SHADOWBOT_REGISTER_URL)}, '_blank'))`,
+  "host.replaceChildren(welcomeText, registerLink)",
+  "return 'injected'",
+  "})()",
+].join("; ")
 
 const WINDOWS_REGISTRY_EXECUTABLES = ["chrome.exe", "msedge.exe", "360ChromeX.exe", "QQBrowser.exe"]
 const REGISTRY_QUERY_TIMEOUT_MS = 1500
@@ -364,11 +391,16 @@ export function createChromiumRuntime({ spawnImpl = spawn, fetchDebug = fetch, e
       }
     },
 
-    async connectPage({ port, pageHost = "yingdao.com", signal, timeoutMs = BROWSER_DEBUG_TIMEOUT_MS }) {
+    async connectPage({ port, pageHost = "yingdao.com", pagePathIncludes = "", signal, timeoutMs = BROWSER_DEBUG_TIMEOUT_MS }) {
       const targetList = await fetchDebugTargets(port, { fetchDebug, signal, timeoutMs })
       const pageTargets = targetList.filter((target) => target?.type === "page" && target.webSocketDebuggerUrl)
+      const matchingHostTargets = pageTargets.filter((target) => String(target.url || "").includes(pageHost))
       const pageTarget =
-        pageTargets.find((target) => String(target.url || "").includes(pageHost)) || pageTargets[0]
+        (pagePathIncludes
+          ? matchingHostTargets.find((target) => String(target.url || "").includes(pagePathIncludes))
+          : null) ||
+        matchingHostTargets[0] ||
+        pageTargets[0]
       if (!pageTarget) return null
       const debugClient = await connectDebugSocket(pageTarget.webSocketDebuggerUrl, { signal, timeoutMs })
       return {
@@ -381,6 +413,14 @@ export function createChromiumRuntime({ spawnImpl = spawn, fetchDebug = fetch, e
           if (evaluated?.exceptionDetails) return ""
           const resultValue = evaluated?.result?.value
           return typeof resultValue === "string" ? resultValue : ""
+        },
+        async cookies() {
+          try {
+            const cookieResult = await debugClient.send("Network.getCookies", { urls: [...SHADOWBOT_COOKIE_ORIGINS] })
+            return Array.isArray(cookieResult?.cookies) ? cookieResult.cookies : []
+          } catch {
+            return []
+          }
         },
         close() {
           debugClient.close()
@@ -406,16 +446,62 @@ function tokensFromConsoleValue(rawValue) {
   return tokens
 }
 
+function tokensFromCookieList(cookieList) {
+  const tokens = []
+  for (const cookieRecord of Array.isArray(cookieList) ? cookieList : []) {
+    if (!cookieRecord || !SHADOWBOT_COOKIE_TOKEN_NAMES.includes(String(cookieRecord.name || ""))) continue
+    const token = normalizeShadowBotToken(cookieRecord.value)
+    if (isTokenShaped(token) && !tokens.includes(token)) tokens.push(token)
+  }
+  return tokens
+}
+
 async function readConsoleTokens({ port, runtime, signal, timeoutMs }) {
+  const tokens = []
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let consolePage = null
+    try {
+      consolePage = await runtime.connectPage({
+        port,
+        pageHost: "yingdao.com",
+        pagePathIncludes: "/login",
+        signal,
+        timeoutMs,
+      })
+      if (!consolePage) return tokens
+      const storedValue = await consolePage.evaluate(CONSOLE_TOKEN_EXPRESSION)
+      for (const token of tokensFromConsoleValue(storedValue)) if (!tokens.includes(token)) tokens.push(token)
+      if (typeof consolePage.cookies === "function") {
+        for (const token of tokensFromCookieList(await consolePage.cookies())) if (!tokens.includes(token)) tokens.push(token)
+      }
+      return tokens
+    } catch (error) {
+      if (signal?.aborted) throw error
+      const isLastAttempt = attempt === 2
+      if (isLastAttempt) return tokens
+      await abortableSleep(400, signal)
+    } finally {
+      try { consolePage?.close?.() } catch {}
+    }
+  }
+  return tokens
+}
+
+async function ensureRegisterEntry({ port, runtime, signal, timeoutMs }) {
   let consolePage = null
   try {
-    consolePage = await runtime.connectPage({ port, pageHost: "yingdao.com", signal, timeoutMs })
-    if (!consolePage) return []
-    const storedValue = await consolePage.evaluate(CONSOLE_TOKEN_EXPRESSION)
-    return tokensFromConsoleValue(storedValue)
+    consolePage = await runtime.connectPage({
+      port,
+      pageHost: "yingdao.com",
+      pagePathIncludes: "/login",
+      signal,
+      timeoutMs,
+    })
+    if (!consolePage) return ""
+    return await consolePage.evaluate(REGISTER_ENTRY_EXPRESSION)
   } catch (error) {
     if (signal?.aborted) throw error
-    return []
+    return ""
   } finally {
     try { consolePage?.close?.() } catch {}
   }
@@ -463,11 +549,28 @@ export async function browserLogin({
     const rejectedTokens = new Set()
     const verificationRetryAt = new Map()
     let lastVerificationError = ""
+    let registerEntryState = ""
+    let registerEntryAttemptedAt = 0
     while (Date.now() < loginDeadline) {
       if (signal?.aborted) throw new Error("浏览器登录已取消")
       if (typeof browserSession?.isRunning === "function" && !browserSession.isRunning()) {
         loginResult = { type: "failed", error: "浏览器已关闭，登录未完成" }
         break
+      }
+      if (Date.now() - registerEntryAttemptedAt > (registerEntryState ? 4000 : 800)) {
+        registerEntryAttemptedAt = Date.now()
+        const registerEntryResult = await ensureRegisterEntry({
+          port: browserSession?.port,
+          runtime,
+          signal,
+          timeoutMs: debugTimeoutMs,
+        })
+        if (registerEntryResult && registerEntryResult !== registerEntryState) {
+          registerEntryState = registerEntryResult
+          if (registerEntryResult === "injected" && !warnings.some((warningText) => warningText.includes(SHADOWBOT_REGISTER_URL))) {
+            warnings.push(`登录页原本没有注册入口，已在页面上补出「注册」链接（${SHADOWBOT_REGISTER_URL}）`)
+          }
+        }
       }
       const candidateTokens = await readConsoleTokens({ port: browserSession?.port, runtime, signal, timeoutMs: debugTimeoutMs })
       for (const token of candidateTokens) {

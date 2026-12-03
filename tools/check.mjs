@@ -44,9 +44,19 @@ const testFilePaths = fileSystem
 const codeFilePaths = ["index.mjs", ...sourceModulePaths, ...toolFilePaths, ...testFilePaths]
 
 const { MODEL_DEFS } = await import(pathToFileURL(repositoryPath("src/models.mjs")).href)
-const { SHADOWBOT_CONSOLE_LOGIN_URL, SHADOWBOT_TOKEN_STORAGE_KEYS } = await import(
-  pathToFileURL(repositoryPath("src/browser-login.mjs")).href
-)
+const { SHADOWBOT_CONSOLE_LOGIN_URL, SHADOWBOT_COOKIE_TOKEN_NAMES, SHADOWBOT_REGISTER_URL, SHADOWBOT_TOKEN_STORAGE_KEYS } =
+  await import(pathToFileURL(repositoryPath("src/browser-login.mjs")).href)
+const browserLoginSourceText = readRepositoryFile("src/browser-login.mjs")
+const expressionSourceOf = (constantName) => {
+  const startIndex = browserLoginSourceText.indexOf(`${constantName} = [`)
+  if (startIndex === -1) return ""
+  const joinIndex = browserLoginSourceText.indexOf("].join(", startIndex)
+  if (joinIndex === -1) return ""
+  const lineEndIndex = browserLoginSourceText.indexOf(String.fromCharCode(10), joinIndex)
+  return browserLoginSourceText.slice(startIndex, lineEndIndex === -1 ? undefined : lineEndIndex)
+}
+const CONSOLE_TOKEN_EXPRESSION_SOURCE = expressionSourceOf("CONSOLE_TOKEN_EXPRESSION")
+const REGISTER_ENTRY_EXPRESSION_SOURCE = expressionSourceOf("REGISTER_ENTRY_EXPRESSION")
 const {
   SHADOWBOT_BASE_URL,
   SHADOWBOT_CHAT_COMPLETIONS_PATH,
@@ -60,7 +70,7 @@ const packageManifest = JSON.parse(readRepositoryFile("package.json"))
 
 {
   const manifestProblems = []
-  if (packageManifest.name !== "@johorionmagpie-shadowbot") manifestProblems.push("package name 应为 @johorionmagpie-shadowbot")
+  if (packageManifest.name !== "@johorion/magpie-shadowbot") manifestProblems.push("package name 应为 @johorion/magpie-shadowbot")
   if (!packageManifest.version) manifestProblems.push("缺 version")
   if (packageManifest.type !== "module") manifestProblems.push('type 必须是 "module"')
   if (packageManifest.main !== "./index.mjs") manifestProblems.push("main 必须是 ./index.mjs")
@@ -257,6 +267,26 @@ if (pluginHooks) {
   } else {
     checkPassed("浏览器登录指向客户端登录页，读取四个 localStorage 键")
   }
+}
+
+{
+  const registerProblems = []
+  if (SHADOWBOT_REGISTER_URL !== `https://www.yingdao.com/register?url_name=${encodeURIComponent(SHADOWBOT_CONSOLE_LOGIN_URL)}`) {
+    registerProblems.push("注册链接必须是官网注册页并带 url_name 回跳参数")
+  }
+  const expressionSources = [CONSOLE_TOKEN_EXPRESSION_SOURCE, REGISTER_ENTRY_EXPRESSION_SOURCE]
+  for (const [expressionIndex, expressionSource] of expressionSources.entries()) {
+    if (!expressionSource.includes('].join("; ")')) {
+      registerProblems.push(`页面表达式 ${expressionIndex + 1} 必须用分号连接，空格连接会被 Runtime.evaluate 当语法错误静默吞掉`)
+    }
+  }
+  const registerExpression = REGISTER_ENTRY_EXPRESSION_SOURCE
+  for (const requiredText of ["xybot-sso-login-logon", "还没账号", "logon", "window.open"]) {
+    if (!registerExpression.includes(requiredText)) registerProblems.push(`注册入口注入缺 ${requiredText}`)
+  }
+  if (!SHADOWBOT_COOKIE_TOKEN_NAMES.includes("token")) registerProblems.push("cookie 兜底必须读 token 键")
+  if (registerProblems.length) registerProblems.forEach(checkFailed)
+  else checkPassed("登录页自动补注册入口，页面表达式用分号连接，token 兜底读 cookie")
 }
 
 {

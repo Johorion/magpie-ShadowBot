@@ -89,6 +89,43 @@ export const MODEL_DEFS = Object.freeze(
   MODEL_DEFINITIONS.map((modelDef) => Object.freeze({ ...modelDef, reasoning: Object.freeze([...modelDef.reasoning]) })),
 )
 
+const BRACKET_PATTERN = /[（(][^）)]*[）)]/gu
+const MODEL_KEY_STRIPPER = /[\s()（）[\]【】·.,:：/\\_]+/gu
+
+export function modelKeyOf(rawModelId) {
+  return String(rawModelId ?? "")
+    .trim()
+    .replace(/^[a-z0-9_-]+\//iu, "")
+    .toLowerCase()
+    .replace(MODEL_KEY_STRIPPER, "")
+}
+
+function modelAliasKeys(modelDef) {
+  const aliasKeys = new Set([modelDef.id, modelDef.name])
+  for (const aliasText of [...aliasKeys]) aliasKeys.add(aliasText.replace(BRACKET_PATTERN, "").trim())
+  return [...aliasKeys].filter(Boolean)
+}
+
+const MODEL_ALIAS_MAP = new Map()
+for (const modelDef of MODEL_DEFS) {
+  for (const aliasKey of modelAliasKeys(modelDef)) {
+    const normalizedKey = modelKeyOf(aliasKey)
+    if (normalizedKey && !MODEL_ALIAS_MAP.has(normalizedKey)) MODEL_ALIAS_MAP.set(normalizedKey, modelDef.id)
+  }
+}
+
+export const MODEL_IDS = Object.freeze(MODEL_DEFS.map((modelDef) => modelDef.id))
+
+export function resolveModelId(rawModelId) {
+  const rawText = String(rawModelId ?? "").trim()
+  if (!rawText) return ""
+  if (MODEL_IDS.includes(rawText)) return rawText
+  const directHit = MODEL_ALIAS_MAP.get(modelKeyOf(rawText))
+  if (directHit) return directHit
+  const withoutBrackets = rawText.replace(BRACKET_PATTERN, "").trim()
+  return MODEL_ALIAS_MAP.get(modelKeyOf(withoutBrackets)) || ""
+}
+
 function variantsOf(reasoningLevels) {
   const variants = {}
   for (const effort of reasoningLevels) variants[effort] = { reasoningEffort: effort }

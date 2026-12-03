@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.10.0 — 2026-12-03
+
+- 登录页补出注册入口：影刀客户端登录页 `https://rpa-client.yingdao.com/login` 本身没有注册按钮，插件在页面加载后往官方留白的 `.xybot-sso-login-logon` 容器里插入「还没账号？注册」，用的是官方 `.logon` 类名，样式由页面自己给，不写死颜色与字号。
+- 注册链接走官网注册页 `https://www.yingdao.com/register?url_name=<登录页地址>`，注册成功按 `url_name` 回到登录页继续登录；注册入口重复执行只会插一次，页面本来就有则不插，补出入口写进登录结果的 `warnings`。
+- 修掉浏览器登录读不到 token 的根因：两段注入脚本原先用空格连接，`const values = [] for (...)` 是语法错误，`Runtime.evaluate` 抛异常后被静默吞成空字符串，token 一直读不到。改成用分号连接，并在真实 Edge 上复验注入与 token 读取都生效。
+- token 兜底增加 cookie：`localStorage` 四个键都读不到时，再读 `www.yingdao.com` / `rpa-client.yingdao.com` / `yingdao.com` 上的 `token`、`ACCESS_TOKEN`、`accessToken`、`access_token`。官网注册成功只写 `token` cookie，这条兜底让注册完直接可用。
+- 页面连接按 `/login` 精确选目标页，注册页在同一窗口打开时不会连错页面。
+- `model` 归一：`loader` 接受模型 id、显示名与 `provider/` 前缀形式，中文全角括号与空格都能解析；`/v1/models` 只返回 id。之前用显示名 `DeepSeek V4.1 Flash 1017（经典）` 或 `影刀指令助手（100 次额度）` 会 404。
+- 未知模型仍返回 404，但错误信息里列出全部可用 id。
+- 修 `tools/check.mjs` 里写错的包名断言（`@johorionmagpie-shadowbot` → `@johorion/magpie-shadowbot`），并把 README、package.json 从 CRLF 换成 LF，自检恢复全绿。
+- 自检新增：注册链接必须是官网注册页且带 `url_name`；页面表达式必须用分号连接；注入脚本必须含官方类名与 `window.open`；cookie 兜底必须包含 `token` 键。
+- 测试从 100 增到 105：覆盖显示名解析、括号与空格变体、未知模型、`/v1/models` 只返回 id、注册入口注入与不重复注入、cookie 兜底。
+
 ## 0.9.0 — 2026-12-01
 
 - 模型能力表同时写 `tool_call`（config 形状）与 `toolcall`（provider 形状），补齐 `capabilities.input/output` 五个模态键、`interleaved`、顶层 `reasoning`/`attachment`/`temperature`。

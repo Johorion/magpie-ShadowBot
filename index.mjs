@@ -4,18 +4,20 @@ import { readFileSync } from "node:fs"
 import { fetchAccountProfile, fetchChatQuota, verifyShadowBotToken } from "./src/account-info.mjs"
 import {
   SHADOWBOT_CONSOLE_LOGIN_URL,
+  SHADOWBOT_REGISTER_URL,
   browserLogin,
 } from "./src/browser-login.mjs"
 import { resolveShadowBotToken } from "./src/credential.mjs"
 import { CODES, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
 import { LOCAL_IMPORT_HINT, importLocalCredentials } from "./src/local-import.mjs"
 import {
-  MODEL_DEFS,
+  MODEL_IDS,
   PROVIDER,
   PROVIDER_NAME,
   PROVIDER_SDK,
   mergeModelRecord,
   modelsForCatalog,
+  resolveModelId,
 } from "./src/models.mjs"
 import {
   SHADOWBOT_BASE_URL,
@@ -44,11 +46,10 @@ function requestPathname(requestInput) {
 }
 
 function modelList() {
-  const catalog = modelsForCatalog()
   return {
     object: "list",
-    data: Object.values(catalog).map((modelRecord) => ({
-      id: modelRecord.id,
+    data: MODEL_IDS.map((modelId) => ({
+      id: modelId,
       object: "model",
       owned_by: PROVIDER_NAME,
     })),
@@ -238,7 +239,8 @@ export const ShadowBotPlugin = async (_ctx = {}, options = {}) => {
       method: "auto",
       opened: true,
       instructions:
-        "已打开 ShadowBot 控制台登录页：在窗口里手动登录，插件会自动读取 token 并用账号资料接口校验一次，不需要复制任何内容。",
+        `已打开 ShadowBot 控制台登录页：在窗口里手动登录，插件会自动读取 token 并用账号资料接口校验一次，不需要复制任何内容。` +
+        `没有影刀账号时，登录卡片上已补出「注册」入口，也可以直接打开 ${SHADOWBOT_REGISTER_URL} 注册，注册完成后回到登录页登录即可。`,
       close: () => loginController.abort(),
       async callback(_value, callbackOptions = {}) {
         const callbackSignal = callbackOptions?.signal
@@ -471,9 +473,15 @@ export const ShadowBotPlugin = async (_ctx = {}, options = {}) => {
               return jsonError(400, "请求体必须是 JSON 对象", CODES.invalidRequest)
             }
 
-            const modelId = String(parsedBody.model || DEFAULT_MODEL_ID)
-            if (!MODEL_DEFS.some((modelDef) => modelDef.id === modelId)) {
-              return jsonError(404, `ShadowBot 不支持模型：${modelId}`, CODES.modelNotFound, "model_not_found")
+            const requestedModelId = String(parsedBody.model || DEFAULT_MODEL_ID)
+            const modelId = resolveModelId(requestedModelId)
+            if (!modelId) {
+              return jsonError(
+                404,
+                `ShadowBot 不支持模型：${requestedModelId}（可用：${MODEL_IDS.join("、")}）`,
+                CODES.modelNotFound,
+                "model_not_found",
+              )
             }
 
             const tokenState = await tokenFromAuth(getAuth)

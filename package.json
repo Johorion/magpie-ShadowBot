@@ -1,6 +1,6 @@
 {
   "name": "@johorion/magpie-shadowbot",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "影刀 RPA（ShadowBot）云端的 6 个模型，在 magpie 里直连 api.winrobot360.com 就能聊，不必开着桌面端；登录可以走浏览器，也可以从本机导入 —— 后者会读 127.0.0.1:42500 的账号接口，账号名与套餐取自 /api/v1/user/info/rich。",
   "type": "module",
   "main": "./index.mjs",

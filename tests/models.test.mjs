@@ -3,10 +3,12 @@ import test from "node:test"
 
 import {
   MODEL_DEFS,
+  MODEL_IDS,
   PROVIDER,
   PROVIDER_NAME,
   mergeModelRecord,
   modelsForCatalog,
+  resolveModelId,
 } from "../src/models.mjs"
 import { SHADOWBOT_BASE_URL } from "../src/transport.mjs"
 
@@ -109,4 +111,29 @@ test("mergeModelRecord 保留用户字段并补齐缺失字段", () => {
   assert.equal(mergedModel.limit.output, 384_000)
   assert.equal(mergedModel.tool_call, true)
   assert.equal(mergedModel.capabilities.input.image, true)
+})
+
+test("id 与显示名都能解析成真正的模型 id", () => {
+  assert.deepEqual([...MODEL_IDS], MODEL_DEFS.map((modelDef) => modelDef.id))
+  for (const modelDef of MODEL_DEFS) {
+    assert.equal(resolveModelId(modelDef.id), modelDef.id)
+    assert.equal(resolveModelId(modelDef.name), modelDef.id)
+    assert.equal(resolveModelId(`shadowbot/${modelDef.id}`), modelDef.id)
+  }
+})
+
+test("带中文全角括号与空格的显示名同样能解析", () => {
+  assert.equal(resolveModelId("DeepSeek V4.1 Flash 1017（经典）"), "deepseek-v4.1-flash-1017")
+  assert.equal(resolveModelId("deepseek-v4.1-flash-1017（经典）"), "deepseek-v4.1-flash-1017")
+  assert.equal(resolveModelId("影刀指令助手（100 次额度）"), "deepseek-v4.1-flash-1017-magic")
+  assert.equal(resolveModelId("影刀指令助手(100次额度)"), "deepseek-v4.1-flash-1017-magic")
+  assert.equal(resolveModelId("  GLM 5.3 Flash  "), "glm-5.3-flash")
+  assert.equal(resolveModelId("shadowbot/影刀指令助手（100 次额度）"), "deepseek-v4.1-flash-1017-magic")
+})
+
+test("未知模型名解析成空字符串，交给调用方报错", () => {
+  assert.equal(resolveModelId("gpt-5-nonexistent"), "")
+  assert.equal(resolveModelId(""), "")
+  assert.equal(resolveModelId(undefined), "")
+  assert.equal(resolveModelId("glm-9-ultra"), "")
 })
