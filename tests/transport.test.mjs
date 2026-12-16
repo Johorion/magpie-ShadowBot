@@ -138,7 +138,7 @@ test("gpt 模型把 chat 形状的 tools 转成 responses 形状", async () => {
   assert.equal(completion.finishReason, "tool_calls")
 })
 
-test("gpt 模型把工具历史转成 responses 可接受的 messages", async () => {
+test("gpt 模型把工具历史转成 responses 的 function_call 与 function_call_output", async () => {
   const calls = []
   const transport = createTransport({
     fetchImpl: async (requestUrl, requestInit) => {
@@ -165,17 +165,12 @@ test("gpt 模型把工具历史转成 responses 可接受的 messages", async ()
   })
 
   const requestBody = JSON.parse(calls[0].requestInit.body)
-  assert.equal(requestBody.messages.length, 3)
-  for (const messageRecord of requestBody.messages) {
-    assert.ok(["system", "developer", "user", "assistant"].includes(messageRecord.role))
-    assert.equal(typeof messageRecord.content, "string")
-    assert.equal(Object.hasOwn(messageRecord, "tool_calls"), false)
-    assert.equal(Object.hasOwn(messageRecord, "tool_call_id"), false)
-  }
-  assert.equal(requestBody.messages[1].role, "assistant")
-  assert.match(requestBody.messages[1].content, /ping/)
-  assert.match(requestBody.messages[2].content, /pong/)
-  assert.match(requestBody.messages[2].content, /工具返回了什么/)
+  assert.deepEqual(requestBody.messages, [
+    { role: "user", content: "调用 ping 工具。" },
+    { type: "function_call", call_id: "call_1", name: "ping", arguments: "{}" },
+    { type: "function_call_output", call_id: "call_1", output: "pong" },
+    { role: "user", content: "工具返回了什么？" },
+  ])
 })
 
 test("native 模型发送 user、recordList、roleCode，并忽略工具参数", async () => {
@@ -288,22 +283,49 @@ test("缺少模型或空消息被拒绝，不发请求", async () => {
   assert.equal(requestCount, 0)
 })
 
-test("云端 401 与 403 都转成 sign_in_required，并保留上游 msg", async () => {
-  for (const upstreamStatus of [401, 403]) {
-    const transport = createTransport({
-      fetchImpl: async () => jsonResponse({ success: false, msg: "token 已过期" }, upstreamStatus),
-    })
+test("云端 401 保留状态并标记登录失效，403 原样保留状态与正文", async () => {
+  const unauthorizedTransport = createTransport({
+    fetchImpl: async () => jsonResponse({ success: false, msg: "token 已过期" }, 401),
+  })
+  await assert.rejects(
+    () => unauthorizedTransport.chat({ model: "deepseek-v4.1-flash", input: "你好", token: "expired-token" }),
+    (error) => {
+      assert.equal(error.status, 401)
+      assert.equal(error.signIn, "expired")
+      assert.equal(error.passthrough, true)
+      assert.match(error.message, /token 已过期/u)
+      return true
+    },
+  )
 
-    await assert.rejects(
-      () => transport.chat({ model: "deepseek-v4.1-flash", input: "你好", token: "expired-token" }),
-      (error) => {
-        assert.equal(error.status, 401)
-        assert.equal(error.code, "sign_in_required")
-        assert.match(error.message, /token 已过期/u)
-        return true
-      },
-    )
-  }
+  const forbiddenTransport = createTransport({
+    fetchImpl: async () => jsonResponse({ success: false, msg: "token 已过期" }, 403),
+  })
+  await assert.rejects(
+    () => forbiddenTransport.chat({ model: "deepseek-v4.1-flash", input: "你好", token: "expired-token" }),
+    (error) => {
+      assert.equal(error.status, 403)
+      assert.equal(error.signIn, "")
+      assert.equal(error.passthrough, true)
+      assert.match(error.message, /token 已过期/u)
+      return true
+    },
+  )
+})
+
+test("裸 401 没有登录失效证据时不标记 signIn", async () => {
+  const transport = createTransport({
+    fetchImpl: async () => jsonResponse({ detail: "request rejected" }, 401),
+  })
+  await assert.rejects(
+    () => transport.chat({ model: "deepseek-v4.1-flash", input: "你好", token: "token-value" }),
+    (error) => {
+      assert.equal(error.status, 401)
+      assert.equal(error.signIn, "")
+      assert.equal(error.passthrough, true)
+      return true
+    },
+  )
 })
 
 test("云端 500 与 400 保留上游状态与 upstream_error 分类", async () => {
@@ -399,23 +421,11 @@ test("网络失败转成 upstream_unavailable，取消原样抛出", async () =>
   )
 })
 
-test("默认请求超时转成 upstream_timeout", async () => {
-  const transport = createTransport({
-    requestTimeoutMs: 20,
-    fetchImpl: (requestUrl, requestInit) =>
-      new Promise((resolvePromise, rejectPromise) => {
-        requestInit.signal.addEventListener("abort", () => rejectPromise(requestInit.signal.reason), { once: true })
-      }),
+test("上游没有 usage 时 parseChatCompletion 不编造零用量", () => {
+  const completion = parseChatCompletion({
+    choices: [{ message: { content: "回答" }, finish_reason: "stop" }],
   })
-
-  await assert.rejects(
-    () => transport.chat({ model: "deepseek-v4.1-flash", input: "你好", token: "token-value" }),
-    (error) => {
-      assert.equal(error.code, "upstream_timeout")
-      assert.equal(error.status, 504)
-      return true
-    },
-  )
+  assert.equal(completion.usage, undefined)
 })
 
 test("parseChatCompletion 解析 completions 的 message 与 usage", () => {

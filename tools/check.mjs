@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 
 import fileSystem from "node:fs"
+
+const { readFileSync } = fileSystem
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
@@ -70,7 +72,7 @@ const packageManifest = JSON.parse(readRepositoryFile("package.json"))
 
 {
   const manifestProblems = []
-  if (packageManifest.name !== "@Johorion/magpie-shadowbot") manifestProblems.push("package name 应为 @Johorion/magpie-shadowbot")
+  if (packageManifest.name !== "@johorion/magpie-shadowbot") manifestProblems.push("package name 应为 @johorion/magpie-shadowbot")
   if (!packageManifest.version) manifestProblems.push("缺 version")
   if (packageManifest.type !== "module") manifestProblems.push('type 必须是 "module"')
   if (packageManifest.main !== "./index.mjs") manifestProblems.push("main 必须是 ./index.mjs")
@@ -148,6 +150,8 @@ if (pluginHooks) {
     if (providerDeclaration.name !== "影刀 ShadowBot") declarationProblems.push("provider 显示名必须是 影刀 ShadowBot")
     if (providerDeclaration.npm !== "@ai-sdk/openai-compatible") declarationProblems.push("provider npm 必须是 @ai-sdk/openai-compatible")
     if (providerDeclaration.api !== SHADOWBOT_BASE_URL) declarationProblems.push("provider.api 必须指向 ShadowBot 云端基址")
+    const website = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).magpie.providers.shadowbot.website
+    if (providerDeclaration.website !== website) declarationProblems.push(`provider.website 必须是 ${website}`)
     const modelIds = Object.keys(providerDeclaration.models || {})
     if (modelIds.length !== MODEL_DEFS.length) {
       declarationProblems.push(`静态模型表应有 ${MODEL_DEFS.length} 个模型，实际 ${modelIds.length} 个`)
@@ -229,7 +233,13 @@ if (pluginHooks) {
 {
   const scannedCodePaths = codeFilePaths.filter((scannedFilePath) => scannedFilePath !== "tools/check.mjs")
   const desktopApiFiles = new Set(["src/local-import.mjs", "tests/local-import.test.mjs"])
-  const loopbackFiles = new Set([...desktopApiFiles, "src/browser-login.mjs", "tests/browser-login.test.mjs"])
+  const loopbackFiles = new Set([
+    ...desktopApiFiles,
+    "src/browser-runtime.mjs",
+    "tests/browser-runtime.test.mjs",
+    "src/browser-login.mjs",
+    "tests/browser-login.test.mjs",
+  ])
   const localApiOffences = []
   for (const codeFilePath of scannedCodePaths) {
     const codeText = readRepositoryFile(codeFilePath)
@@ -292,8 +302,14 @@ if (pluginHooks) {
 {
   const browserLoginSource = readRepositoryFile("src/browser-login.mjs")
   const profileProblems = []
-  if (!browserLoginSource.includes("--disable-blink-features=AutomationControlled")) {
-    profileProblems.push("浏览器启动必须带 --disable-blink-features=AutomationControlled")
+  if (browserLoginSource.includes("--disable-blink-features=AutomationControlled")) {
+    profileProblems.push("浏览器启动不能带 --disable-blink-features=AutomationControlled（会触发 Chrome 不受支持标记横幅）")
+  }
+  if (!browserLoginSource.includes("prepareBrowserPage")) {
+    profileProblems.push("浏览器登录必须用 browser-runtime 的 prepareBrowserPage 注入 webdriver=false")
+  }
+  if (!browserLoginSource.includes("--exclude-switches=enable-automation")) {
+    profileProblems.push("浏览器启动必须排除 enable-automation 开关")
   }
   if (!browserLoginSource.includes("--no-proxy-server")) {
     profileProblems.push("浏览器登录必须直连，不继承可能失效的系统代理")
@@ -333,14 +349,14 @@ if (pluginHooks) {
 {
   const readmeText = readRepositoryFile("README.md")
   const readmeProblems = []
-  for (const requiredText of ["两条入口", "/api/v1/ai/chat", "recordList", "127.0.0.1:42500", "Node 22.19", "AI对话次数", "影刀指令次数"]) {
+  for (const requiredText of ["6 个模型", "浏览器登录", "从本机导入", "/api/v1/ai/chat", "AI 对话次数", "影刀指令次数", "非 2xx"]) {
     if (!readmeText.includes(requiredText)) readmeProblems.push(`README 缺 ${requiredText}`)
   }
   for (const removedText of ["三条入口", "OpenCode", "粘贴平台 token"]) {
     if (readmeText.includes(removedText)) readmeProblems.push(`README 仍含 ${removedText}`)
   }
   if (readmeProblems.length) readmeProblems.forEach(checkFailed)
-  else checkPassed("README 与两条登录入口、native 请求体、42500 范围、模型数量一致")
+  else checkPassed("README 与登录入口、native 请求体、模型数量与错误透传一致")
 }
 
 {

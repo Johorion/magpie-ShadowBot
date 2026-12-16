@@ -6,7 +6,12 @@ export const SHADOWBOT_CHAT_COMPLETIONS_PATH = "/api/rpa-ai/v1/chat/completions"
 export const SHADOWBOT_CHAT_RESPONSES_PATH = "/api/rpa-ai/v1/chat/responses"
 export const SHADOWBOT_NATIVE_CHAT_PATH = "/api/v1/ai/chat"
 export const SHADOWBOT_ROLE_CODE = "copilot"
-const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
+
+const LOGIN_FAILURE_PATTERN =
+  /登录失效|登录已失效|请重新登录|重新登录|未登录|未认证|登录态|token\s*(?:已)?过期|令牌.*过期|invalid\s+token|token\s+expired/iu
+const QUOTA_PATTERN =
+  /积分不足|余额不足|额度不足|额度已用尽|用量耗尽|积分已用完|请先增购|欠费|insufficient[_\s-]?(?:quota|credits?|balance)|quota[_\s-]?exceeded/iu
+const RATE_LIMIT_PATTERN = /请求过于频繁|限流|rate\s*limit|too\s+many\s+requests/iu
 
 const NATIVE_ROLE_CODES = Object.freeze({
   "deepseek-v4.1-flash-1017": "copilot",
@@ -14,12 +19,29 @@ const NATIVE_ROLE_CODES = Object.freeze({
 })
 
 export class ShadowBotCloudError extends Error {
-  constructor(message, { status = 0, code = CODES.upstreamError, retryAfter = "" } = {}) {
+  constructor(
+    message,
+    {
+      status = 0,
+      code = CODES.upstreamError,
+      retryAfter = "",
+      signIn = "",
+      upstreamStatus = 0,
+      rawBody = "",
+      contentType = "",
+      passthrough = false,
+    } = {},
+  ) {
     super(message)
     this.name = "ShadowBotCloudError"
     this.status = status
     this.code = code
     this.retryAfter = retryAfter
+    this.signIn = signIn
+    this.upstreamStatus = upstreamStatus
+    this.rawBody = rawBody
+    this.contentType = contentType
+    this.passthrough = passthrough
   }
 }
 
@@ -54,16 +76,19 @@ function textOfContent(content) {
     .join("")
 }
 
-function requestSignalOf(signal, timeoutMs) {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return signal
-  const timeoutSignal = AbortSignal.timeout(timeoutMs)
-  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+function isLoginFailure(code, message) {
+  return Number(code) === 401 || LOGIN_FAILURE_PATTERN.test(String(message || ""))
 }
 
 export function usageOf(usage) {
-  const promptTokens = Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0) || 0
-  const completionTokens = Number(usage?.completion_tokens ?? usage?.output_tokens ?? 0) || 0
-  const totalTokens = Number(usage?.total_tokens ?? usage?.total ?? 0) || promptTokens + completionTokens
+  if (!usage || typeof usage !== "object") return undefined
+  const fields = ["prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens", "total"]
+  if (!fields.some((field) => usage[field] !== undefined && usage[field] !== null && Number.isFinite(Number(usage[field])))) {
+    return undefined
+  }
+  const promptTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || 0
+  const completionTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || 0
+  const totalTokens = Number(usage.total_tokens ?? usage.total ?? 0) || promptTokens + completionTokens
   return {
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
@@ -75,22 +100,35 @@ function assertPayloadSucceeded(payload, responseRecord) {
   const nestedPayload = nestedPayloadOf(payload)
   const payloadCode = payload?.code ?? nestedPayload.code
   const payloadSuccess = payload?.success ?? nestedPayload.success
-  const payloadFailed = payloadSuccess === false || (payloadCode !== undefined && Number(payloadCode) !== 200)
+  const hasPayloadCode = payloadCode !== undefined && payloadCode !== null && payloadCode !== ""
+  const payloadFailed = payloadSuccess === false || (hasPayloadCode && Number(payloadCode) !== 200)
   if (!payloadFailed) return
 
   const numericCode = Number(payloadCode)
-  const failureMessage = messageOf(payload, "") || messageOf(nestedPayload, "") || `ShadowBot 云端返回失败（code ${payloadCode}）`
-  if (numericCode === 401 || numericCode === 403) {
-    throw new ShadowBotCloudError(failureMessage, { status: 401, code: CODES.signInRequired })
+  const failureMessage = messageOf(payload, "") || messageOf(nestedPayload, "") || responseRecord?.text || ""
+  let status = 502
+  let signIn = ""
+  if (isLoginFailure(payloadCode, failureMessage)) {
+    status = 401
+    signIn = "expired"
+  } else if (numericCode === 402 || QUOTA_PATTERN.test(failureMessage)) {
+    status = 402
+    signIn = "kept"
+  } else if (numericCode === 429 || RATE_LIMIT_PATTERN.test(failureMessage)) {
+    status = 429
+  } else if (numericCode === 403) {
+    status = 403
+  } else if (numericCode === 404) {
+    status = 404
+  } else if (numericCode === 400) {
+    status = 400
   }
-  if (numericCode === 429) {
-    throw new ShadowBotCloudError(failureMessage, {
-      status: 429,
-      code: CODES.upstreamError,
-      retryAfter: responseRecord?.retryAfter || "",
-    })
-  }
-  throw new ShadowBotCloudError(failureMessage, { status: 502, code: CODES.upstreamError })
+  throw new ShadowBotCloudError(failureMessage, {
+    status,
+    code: status === 401 ? CODES.signInRequired : CODES.upstreamError,
+    signIn,
+    retryAfter: responseRecord?.retryAfter || "",
+  })
 }
 
 function responsesContentOf(outputItems) {
@@ -257,40 +295,47 @@ function responsesToolChoiceOf(toolChoice) {
   return functionName ? { type: "function", name: String(functionName) } : undefined
 }
 
-function responsesMessagesOf(messageList) {
+function responsesInputItemsOf(messageList) {
   const items = []
   for (const messageRecord of Array.isArray(messageList) ? messageList : []) {
     const role = String(messageRecord?.role || "user")
     const contentText = textOfContent(messageRecord?.content)
     if (role === "assistant") {
-      const callTexts = (Array.isArray(messageRecord?.tool_calls) ? messageRecord.tool_calls : [])
-        .map((toolCall) => {
-          const toolName = String(toolCall?.function?.name || toolCall?.name || "").trim()
-          if (!toolName) return ""
-          const rawArguments = toolCall?.function?.arguments ?? toolCall?.arguments
-          const argumentsText = typeof rawArguments === "string" ? rawArguments : JSON.stringify(rawArguments ?? {})
-          return `调用工具 ${toolName}，参数 ${argumentsText || "{}"}`
+      if (contentText) items.push({ role: "assistant", content: contentText })
+      const toolCalls = Array.isArray(messageRecord?.tool_calls) ? messageRecord.tool_calls : []
+      for (const toolCall of toolCalls) {
+        const functionRecord =
+          toolCall?.function && typeof toolCall.function === "object" ? toolCall.function : toolCall
+        if (!functionRecord?.name) continue
+        const rawArguments = functionRecord.arguments ?? toolCall?.arguments
+        items.push({
+          type: "function_call",
+          call_id: String(toolCall?.id ?? toolCall?.call_id ?? ""),
+          name: String(functionRecord.name),
+          arguments: typeof rawArguments === "string" ? rawArguments : JSON.stringify(rawArguments ?? {}),
         })
-        .filter(Boolean)
-      const text = [contentText, ...callTexts].filter(Boolean).join("\n")
-      items.push({ role: "assistant", content: text || " " })
+      }
+      const legacyFunctionCall = messageRecord?.function_call
+      if (legacyFunctionCall?.name) {
+        const rawArguments = legacyFunctionCall.arguments
+        items.push({
+          type: "function_call",
+          call_id: String(messageRecord?.id ?? ""),
+          name: String(legacyFunctionCall.name),
+          arguments: typeof rawArguments === "string" ? rawArguments : JSON.stringify(rawArguments ?? {}),
+        })
+      }
       continue
     }
     if (role === "tool" || role === "function") {
-      const toolName = String(messageRecord?.name || messageRecord?.tool_call_id || "工具").trim()
-      items.push({ role: "user", content: `【工具结果 ${toolName}】\n${contentText}` })
+      const callId = String(messageRecord?.tool_call_id ?? messageRecord?.call_id ?? messageRecord?.id ?? "")
+      items.push({ type: "function_call_output", call_id: callId, output: contentText || " " })
       continue
     }
-    const normalizedRole = ["system", "developer", "user", "assistant"].includes(role) ? role : "user"
+    const normalizedRole = ["system", "developer", "user"].includes(role) ? role : "user"
     items.push({ role: normalizedRole, content: contentText || " " })
   }
-  const merged = []
-  for (const item of items) {
-    const previous = merged[merged.length - 1]
-    if (previous && previous.role === item.role) previous.content = `${previous.content}\n\n${item.content}`
-    else merged.push(item)
-  }
-  return merged
+  return items
 }
 
 function requestBodyOf({ model, messageList, nativeChat, roleCode, nativeRoleCode, temperature, tools, toolChoice, maxTokens, reasoningEffort }) {
@@ -298,7 +343,7 @@ function requestBodyOf({ model, messageList, nativeChat, roleCode, nativeRoleCod
     return { user: nativeUserTextOf(messageList), recordList: [], roleCode: nativeRoleCode }
   }
   const responsesApi = chatPathForModel(model) === SHADOWBOT_CHAT_RESPONSES_PATH
-  const body = { roleCode, model, stream: false, messages: responsesApi ? responsesMessagesOf(messageList) : messageList }
+  const body = { roleCode, model, stream: false, messages: responsesApi ? responsesInputItemsOf(messageList) : messageList }
   if (Number.isFinite(temperature)) body.temperature = temperature
   if (Number.isFinite(maxTokens) && maxTokens > 0) body.max_tokens = maxTokens
   if (reasoningEffort) body.reasoning_effort = reasoningEffort
@@ -316,7 +361,6 @@ export function createTransport({
   fetchImpl = fetch,
   token = "",
   defaultHeaders = {},
-  requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   signal,
 } = {}) {
   if (!baseURL) throw new Error("createTransport 需要 baseURL")
@@ -332,7 +376,6 @@ export function createTransport({
       headers = {},
       token: requestToken = token,
       signal: requestSignal = signal,
-      timeoutMs = requestTimeoutMs,
     } = {},
   ) {
     if (!String(apiPath || "").trim()) throw new Error("request 需要 path")
@@ -353,16 +396,10 @@ export function createTransport({
         method,
         headers: requestHeaders,
         body: requestBody,
-        signal: requestSignalOf(requestSignal, timeoutMs),
+        signal: requestSignal,
       })
     } catch (requestError) {
       if (requestError?.name === "AbortError") throw requestError
-      if (requestError?.name === "TimeoutError") {
-        throw new ShadowBotCloudError(`请求 ShadowBot 云端超时（${normalizedBaseURL}）`, {
-          status: 504,
-          code: CODES.upstreamTimeout,
-        })
-      }
       throw new ShadowBotCloudError(`连不上 ShadowBot 云端（${normalizedBaseURL}）：${String(requestError?.message || requestError)}`, {
         status: 0,
         code: CODES.upstreamUnavailable,
@@ -381,6 +418,7 @@ export function createTransport({
       text: responseText,
       data: responseData,
       retryAfter: response.headers.get("retry-after") || "",
+      contentType: response.headers.get("content-type") || "",
     }
   }
 
@@ -406,7 +444,7 @@ export function createTransport({
       throw new ShadowBotCloudError("没有可发送的文本", { status: 400, code: CODES.invalidRequest })
     }
     if (!String(chatToken || "").trim()) {
-      throw new ShadowBotCloudError(SIGN_IN_MESSAGE, { status: 401, code: CODES.signInRequired })
+      throw new ShadowBotCloudError(SIGN_IN_MESSAGE, { status: 401, code: CODES.signInRequired, signIn: "expired" })
     }
 
     const nativeChat = Object.hasOwn(NATIVE_ROLE_CODES, modelId)
@@ -429,12 +467,23 @@ export function createTransport({
     })
 
     if (!responseRecord.ok) {
-      const failureMessage = messageOf(responseRecord.data, `ShadowBot 云端返回 HTTP ${responseRecord.status}`)
-      const failureStatus = responseRecord.status === 401 || responseRecord.status === 403 ? 401 : responseRecord.status
+      const failureMessage = messageOf(responseRecord.data, "") || responseRecord.text || ""
+      const failureCode = responseRecord.data?.code ?? responseRecord.data?.data?.code
+      const signIn =
+        responseRecord.status === 402
+          ? "kept"
+          : responseRecord.status === 401 && isLoginFailure(failureCode, failureMessage)
+            ? "expired"
+            : ""
       throw new ShadowBotCloudError(failureMessage, {
-        status: failureStatus,
-        code: failureStatus === 401 ? CODES.signInRequired : CODES.upstreamError,
+        status: responseRecord.status,
+        code: signIn === "expired" ? CODES.signInRequired : CODES.upstreamError,
+        signIn,
         retryAfter: responseRecord.retryAfter,
+        upstreamStatus: responseRecord.status,
+        rawBody: responseRecord.text,
+        contentType: responseRecord.contentType,
+        passthrough: true,
       })
     }
 

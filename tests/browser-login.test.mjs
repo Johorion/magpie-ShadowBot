@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import test from "node:test"
@@ -17,6 +17,8 @@ import {
   findChromiumBrowser,
 } from "../src/browser-login.mjs"
 
+const idlePreparePage = async () => ({ close() {} })
+
 function createFakeRuntime({
   storageSequence = [[""]],
   launchError = "",
@@ -32,7 +34,6 @@ function createFakeRuntime({
       if (launchError) throw new Error(launchError)
       return {
         port: 9222,
-        isRunning: () => true,
         async close() {
           state.closeCount += 1
         },
@@ -359,4 +360,127 @@ test("findChromiumBrowser 优先使用 SHADOWBOT_BROWSER 指定的路径", async
     overridePath,
   )
   assert.equal(await findChromiumBrowser({ platformName: "linux", environment: {}, exists: () => false }), "")
+})
+
+function createLauncherChild(processId) {
+  const exitHandlers = []
+  return {
+    pid: processId,
+    exitCode: null,
+    signalCode: null,
+    once(eventName, handler) {
+      if (eventName === "exit") exitHandlers.push(handler)
+    },
+    emitExit(exitCode) {
+      this.exitCode = exitCode
+      for (const exitHandler of [...exitHandlers]) exitHandler(exitCode, null)
+    },
+    kill() {
+      this.emitExit(0)
+      return true
+    },
+  }
+}
+
+test("启动器退出后调试端口就绪仍算启动成功", async (testContext) => {
+  const profileDirectory = mkdtempSync(join(tmpdir(), BROWSER_PROFILE_PREFIX))
+  testContext.after(() => rmSync(profileDirectory, { recursive: true, force: true }))
+  const launcherChild = createLauncherChild(4251)
+  const spawnImpl = () => {
+    queueMicrotask(() => {
+      launcherChild.emitExit(0)
+      writeFileSync(join(profileDirectory, "DevToolsActivePort"), "9333\n/devtools/browser/fake\n")
+    })
+    return launcherChild
+  }
+  const runtime = createChromiumRuntime({ spawnImpl, platformName: "linux", preparePage: idlePreparePage })
+  const session = await runtime.launch({
+    executablePath: "/fake/chrome",
+    profileDirectory,
+    url: SHADOWBOT_CONSOLE_LOGIN_URL,
+  })
+  assert.equal(session.port, 9333)
+  await session.close()
+})
+
+test("启动器退出且端口始终没有出现时，先等 1.5 秒确认再失败", async (testContext) => {
+  const profileDirectory = mkdtempSync(join(tmpdir(), BROWSER_PROFILE_PREFIX))
+  testContext.after(() => rmSync(profileDirectory, { recursive: true, force: true }))
+  const launcherChild = createLauncherChild(4252)
+  const spawnImpl = () => {
+    queueMicrotask(() => launcherChild.emitExit(3))
+    return launcherChild
+  }
+  const runtime = createChromiumRuntime({ spawnImpl, platformName: "linux" })
+  const startedAt = Date.now()
+  await assert.rejects(
+    () => runtime.launch({ executablePath: "/fake/chrome", profileDirectory, url: SHADOWBOT_CONSOLE_LOGIN_URL }),
+    /浏览器启动后立即退出/u,
+  )
+  assert.ok(Date.now() - startedAt >= 1400, "退出码不是失败信号：必须先等 1.5 秒确认调试端口")
+})
+
+test("isAlive 只看调试端口，不看启动器退出码", async (testContext) => {
+  const profileDirectory = mkdtempSync(join(tmpdir(), BROWSER_PROFILE_PREFIX))
+  testContext.after(() => rmSync(profileDirectory, { recursive: true, force: true }))
+  const launcherChild = createLauncherChild(4253)
+  const spawnImpl = () => {
+    writeFileSync(join(profileDirectory, "DevToolsActivePort"), "9334\n/devtools/browser/fake\n")
+    queueMicrotask(() => launcherChild.emitExit(0))
+    return launcherChild
+  }
+  const aliveRuntime = createChromiumRuntime({
+    spawnImpl,
+    platformName: "linux",
+    preparePage: idlePreparePage,
+    fetchDebug: async () => new Response("{}", { status: 200 }),
+  })
+  const aliveSession = await aliveRuntime.launch({
+    executablePath: "/fake/chrome",
+    profileDirectory,
+    url: SHADOWBOT_CONSOLE_LOGIN_URL,
+  })
+  assert.equal(await aliveSession.isAlive(), true)
+  await aliveSession.close()
+
+  const deadRuntime = createChromiumRuntime({
+    spawnImpl,
+    platformName: "linux",
+    preparePage: idlePreparePage,
+    fetchDebug: async () => {
+      throw new Error("connect refused")
+    },
+  })
+  const deadSession = await deadRuntime.launch({
+    executablePath: "/fake/chrome",
+    profileDirectory,
+    url: SHADOWBOT_CONSOLE_LOGIN_URL,
+  })
+  assert.equal(await deadSession.isAlive(), false)
+  await deadSession.close()
+})
+
+test("调试端口连续不可达时按浏览器已关闭结束登录", async () => {
+  const runtime = {
+    async launch({ profileDirectory }) {
+      return {
+        port: 9222,
+        isAlive: async () => false,
+        async close() {
+          rmSync(profileDirectory, { recursive: true, force: true })
+        },
+      }
+    },
+    async connectPage() {
+      return null
+    },
+  }
+  const result = await browserLogin({
+    runtime,
+    findBrowserImpl: async () => "/fake/chrome",
+    timeoutMs: 300,
+    pollIntervalMs: 10,
+  })
+  assert.equal(result.type, "failed")
+  assert.match(result.error, /浏览器已关闭/u)
 })

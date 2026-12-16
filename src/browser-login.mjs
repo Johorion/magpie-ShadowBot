@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+import { findChromiumBrowser as findInstalledChromiumBrowser, prepareBrowserPage } from "./browser-runtime.mjs"
 import { isTokenShaped, normalizeShadowBotToken } from "./credential.mjs"
 
 export const SHADOWBOT_CONSOLE_LOGIN_URL = "https://rpa-client.yingdao.com/login"
@@ -20,6 +21,8 @@ const BROWSER_LOGIN_TIMEOUT_MS = 5 * 60 * 1000
 const BROWSER_POLL_INTERVAL_MS = 1500
 const BROWSER_START_TIMEOUT_MS = 15 * 1000
 const BROWSER_DEBUG_TIMEOUT_MS = 5 * 1000
+const LAUNCHER_EXIT_GRACE_MS = 1500
+const DEBUG_PROBE_MISS_LIMIT = 2
 export const BROWSER_ENV = "SHADOWBOT_BROWSER"
 export const BROWSER_PROFILE_PREFIX = "magpie-shadowbot-"
 
@@ -177,6 +180,14 @@ export async function findChromiumBrowser({
   exists = existsSync,
   registryLookup = windowsRegistryBrowserPath,
 } = {}) {
+  if (environment === process.env) {
+    const installedBrowser = findInstalledChromiumBrowser({
+      platform: platformName,
+      env: environment,
+      overridePath: environment?.[BROWSER_ENV],
+    })
+    if (installedBrowser) return installedBrowser
+  }
   const foundCandidate = chromiumBrowserCandidates(platformName, environment).find((candidatePath) => exists(candidatePath))
   if (foundCandidate) return foundCandidate
   if (platformName !== "win32") return ""
@@ -331,7 +342,19 @@ async function fetchDebugTargets(port, { fetchDebug = fetch, signal, timeoutMs =
   return Array.isArray(targetList) ? targetList : []
 }
 
-export function createChromiumRuntime({ spawnImpl = spawn, fetchDebug = fetch, exists = existsSync, platformName = process.platform } = {}) {
+async function debugEndpointAlive(port, { fetchDebug = fetch, timeoutMs = BROWSER_DEBUG_TIMEOUT_MS } = {}) {
+  if (!Number.isFinite(port) || port <= 0) return false
+  try {
+    const debugResponse = await fetchDebug(`http://127.0.0.1:${port}/json/version`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    return debugResponse.ok
+  } catch {
+    return false
+  }
+}
+
+export function createChromiumRuntime({ spawnImpl = spawn, fetchDebug = fetch, exists = existsSync, platformName = process.platform, preparePage = prepareBrowserPage } = {}) {
   return {
     async launch({ executablePath, profileDirectory, url, timeoutMs = BROWSER_START_TIMEOUT_MS, signal }) {
       const browserArguments = [
@@ -340,7 +363,7 @@ export function createChromiumRuntime({ spawnImpl = spawn, fetchDebug = fetch, e
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-features=Translate",
-        "--disable-blink-features=AutomationControlled",
+        "--exclude-switches=enable-automation",
         "--no-proxy-server",
         "--disable-popup-blocking",
         url,
@@ -349,13 +372,20 @@ export function createChromiumRuntime({ spawnImpl = spawn, fetchDebug = fetch, e
       const childProcess = spawnImpl(executablePath, browserArguments, { stdio: "ignore" })
       let spawnFailure = null
       let closeRequested = false
+      let stealthPage = null
+      const launcherExit = { at: 0, code: null }
       childProcess.once("error", (error) => {
         spawnFailure ||= error
+      })
+      childProcess.once("exit", (exitCode, exitSignal) => {
+        if (!launcherExit.at) launcherExit.at = Date.now()
+        launcherExit.code = exitCode ?? exitSignal ?? "unknown"
       })
 
       async function close() {
         if (closeRequested) return
         closeRequested = true
+        try { stealthPage?.close() } catch {}
         if (platformName === "win32" && childProcess.pid && childProcess.exitCode === null) {
           const taskkillPath = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe")
           try {
@@ -375,12 +405,22 @@ export function createChromiumRuntime({ spawnImpl = spawn, fetchDebug = fetch, e
             const debugPort = Number(readFileSync(portFilePath, "utf8").split(/\r?\n/u)[0])
             if (Number.isFinite(debugPort) && debugPort > 0) {
               started = true
-              return { port: debugPort, close, isRunning: () => childProcess.exitCode === null && !closeRequested }
+              stealthPage = await preparePage({
+                port: debugPort,
+                url,
+                timeoutMs: Math.min(15_000, Math.max(250, startDeadline - Date.now())),
+                signal,
+              }).catch(() => null)
+              return {
+                port: debugPort,
+                close,
+                isAlive: () => !closeRequested && debugEndpointAlive(debugPort, { fetchDebug }),
+              }
             }
           }
-          if (childProcess.exitCode !== null) {
+          if (launcherExit.at && Date.now() - launcherExit.at >= LAUNCHER_EXIT_GRACE_MS) {
             throw new Error(
-              `浏览器启动后立即退出（退出码 ${childProcess.exitCode}），登录未完成：请关掉刚弹出的浏览器窗口后重试，或改用「从本机导入」`,
+              `浏览器启动后立即退出（退出码 ${launcherExit.code}），调试端口没有出现：请关掉刚弹出的浏览器窗口后重试，或改用「从本机导入」`,
             )
           }
           await abortableSleep(200, signal)
@@ -551,11 +591,17 @@ export async function browserLogin({
     let lastVerificationError = ""
     let registerEntryState = ""
     let registerEntryAttemptedAt = 0
+    let debugProbeMisses = 0
     while (Date.now() < loginDeadline) {
       if (signal?.aborted) throw new Error("浏览器登录已取消")
-      if (typeof browserSession?.isRunning === "function" && !browserSession.isRunning()) {
-        loginResult = { type: "failed", error: "浏览器已关闭，登录未完成" }
-        break
+      if (typeof browserSession?.isAlive === "function" && !(await browserSession.isAlive())) {
+        debugProbeMisses += 1
+        if (debugProbeMisses >= DEBUG_PROBE_MISS_LIMIT) {
+          loginResult = { type: "failed", error: "浏览器已关闭，登录未完成" }
+          break
+        }
+      } else {
+        debugProbeMisses = 0
       }
       if (Date.now() - registerEntryAttemptedAt > (registerEntryState ? 4000 : 800)) {
         registerEntryAttemptedAt = Date.now()

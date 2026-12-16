@@ -1,9 +1,7 @@
 export const CODES = Object.freeze({
   signInRequired: "sign_in_required",
   invalidRequest: "invalid_request",
-  modelNotFound: "model_not_found",
   upstreamUnavailable: "upstream_unavailable",
-  upstreamTimeout: "upstream_timeout",
   upstreamError: "upstream_error",
   notImplemented: "not_implemented",
 })
@@ -11,9 +9,7 @@ export const CODES = Object.freeze({
 const ERROR_TYPES = Object.freeze({
   sign_in_required: "authentication_error",
   invalid_request: "invalid_request_error",
-  model_not_found: "model_not_found",
   upstream_unavailable: "upstream_error",
-  upstream_timeout: "upstream_error",
   upstream_error: "upstream_error",
   not_implemented: "not_implemented",
 })
@@ -34,7 +30,7 @@ export function jsonError(status, message, code, type, extraHeaders = {}) {
 }
 
 export function signInRequired(message) {
-  return jsonError(401, message, CODES.signInRequired)
+  return jsonError(401, message, CODES.signInRequired, undefined, { "X-Magpie-Sign-In": "expired" })
 }
 
 export function notImplemented(message) {

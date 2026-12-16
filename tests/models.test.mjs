@@ -37,7 +37,8 @@ test("模型条目同时满足 config 与 provider 两种能力拼写", () => {
     assert.equal(modelRecord.api.id, modelId)
     assert.equal(modelRecord.api.url, SHADOWBOT_BASE_URL)
     assert.equal(modelRecord.api.npm, "@ai-sdk/openai-compatible")
-    assert.equal(modelRecord.status, "active")
+    assert.equal("status" in modelRecord, false)
+    assert.equal("cost" in modelRecord, false)
     assert.equal(modelRecord.tool_call, modelDef.toolcall)
     assert.equal(modelRecord.toolcall, modelDef.toolcall)
     assert.equal(modelRecord.temperature, modelDef.temperature)
@@ -46,6 +47,8 @@ test("模型条目同时满足 config 与 provider 两种能力拼写", () => {
     assert.equal(modelRecord.capabilities.temperature, modelDef.temperature)
     assert.equal(modelRecord.capabilities.reasoning, modelDef.reasoning.length > 0)
     assert.equal(modelRecord.capabilities.interleaved, false)
+    assert.ok(Array.isArray(modelRecord.modalities.input))
+    assert.ok(Array.isArray(modelRecord.modalities.output))
     for (const modalityKey of MODALITY_KEYS) {
       assert.equal(typeof modelRecord.capabilities.input[modalityKey], "boolean")
       assert.equal(typeof modelRecord.capabilities.output[modalityKey], "boolean")

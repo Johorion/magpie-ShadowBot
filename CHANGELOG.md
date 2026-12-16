@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.2 — 2026-12-16
+
+- 非 2xx 响应原样透传上游状态码与正文；403、404、429、5xx 不再改写；429 保留 `Retry-After`；401 只在登录失效证据时带 `X-Magpie-Sign-In: expired`；402 带 `kept`。
+- HTTP 200 业务错误按语义映射状态码并保留上游 message 原文；移除本地超时与 `renew`、`cost`、`status` 等无依据字段。
+- 未知模型不本地 404，原样交上游判定；gpt responses 路径把工具历史转为原生 `function_call` / `function_call_output`，不再扁平化成文本。
+- 上游未返回 usage 时省略 usage，不再输出固定 0；补齐模型能力字段检查。
+- 验证：`node --test "tests/*.test.mjs"` 117 项通过；`node tools/check.mjs` 全部通过。
+
 ## 0.10.1 — 2026-12-04
 
 - 修复 `gpt-*` 模型带工具历史的第二轮请求 503：responses 路径现在把 chat 形状的 `messages` 转成 Responses 能接受的输入。`role:"tool"` / `"function"` 变成 `role:"user"` 文本并保留工具名与结果；`assistant.tool_calls` 变成 assistant 文本并保留工具名与参数；丢掉 `tool_calls` / `tool_call_id` / `name`；每项都有字符串 `content`；相邻同 role 合并。非 `gpt-` 的 completions 路径不变。

@@ -328,7 +328,7 @@ test("usage 用同一个 token 查账号资料与两套 AI 次数", async () => 
   assert.equal(usageResult.user, "Johorion")
   assert.equal(usageResult.plan, "创业版")
   assert.equal(usageResult.until, "2027-01-01 23:59:59")
-  assert.equal(usageResult.renew, "off")
+  assert.equal(Object.hasOwn(usageResult, "renew"), false)
   assert.equal(usageResult.signIn, "kept")
   assert.deepEqual(usageResult.windows, [
     { name: "AI对话次数", used: 6.67, amount: 20, limit: 300, unit: "次", display: "剩余 280 次 · 12-31 17:55 刷新" },
@@ -700,21 +700,21 @@ test("JSON null 与数组请求体返回 400 invalid_request", async () => {
   assert.equal(recorder.calls.length, 0)
 })
 
-test("上游 HTTP 400 返回 502 upstream_error，不当成本地参数错误", async () => {
-  const recorder = createRecorder({ detail: "Failed to read request" }, 400)
+test("上游 HTTP 400 原样透传状态与正文", async () => {
+  const payload = { detail: "Failed to read request" }
+  const recorder = createRecorder(payload, 400)
   const cloudHooks = await ShadowBotPlugin({}, { fetchImpl: recorder.fetchImpl })
   const loader = await cloudHooks.auth.loader(async () => ({ access: "token-value" }))
   const response = await loader.fetch("https://placeholder.invalid/v1/chat/completions", {
     method: "POST",
     body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "你好" }] }),
   })
-  assert.equal(response.status, 502)
-  const responseBody = await response.json()
-  assert.equal(responseBody.error.code, "upstream_error")
-  assert.match(responseBody.error.message, /Failed to read request/u)
+  assert.equal(response.status, 400)
+  assert.equal(response.headers.get("content-type"), "application/json")
+  assert.deepEqual(await response.json(), payload)
 })
 
-test("上游 HTTP 429 保留 429 与 Retry-After", async () => {
+test("上游 HTTP 429 原样透传 429、正文与 Retry-After", async () => {
   const recorder = createRecorder({ msg: "限流" }, 429)
   recorder.fetchImpl = async (requestUrl, requestInit) => {
     recorder.calls.push({ requestUrl: String(requestUrl), requestInit })
@@ -728,7 +728,7 @@ test("上游 HTTP 429 保留 429 与 Retry-After", async () => {
   })
   assert.equal(response.status, 429)
   assert.equal(response.headers.get("retry-after"), "7")
-  assert.equal((await response.json()).error.code, "upstream_error")
+  assert.deepEqual(await response.json(), { msg: "限流" })
 })
 
 test("请求被取消时 loader 重新抛出 AbortError", async () => {
@@ -749,18 +749,19 @@ test("请求被取消时 loader 重新抛出 AbortError", async () => {
   )
 })
 
-test("未知模型返回 404 model_not_found，未知路径返回 501", async () => {
-  const cloudHooks = await ShadowBotPlugin({}, { fetchImpl: createRecorder(completionsPayload()).fetchImpl })
+test("未知模型交给上游判定，未知路径返回 501", async () => {
+  const recorder = createRecorder({ error: { message: "无效模型id" } }, 400)
+  const cloudHooks = await ShadowBotPlugin({}, { fetchImpl: recorder.fetchImpl })
   const loader = await cloudHooks.auth.loader(async () => ({ access: "token-value" }))
 
   const unknownModelResponse = await loader.fetch("https://placeholder.invalid/v1/chat/completions", {
     method: "POST",
     body: JSON.stringify({ model: "no-such-model", messages: [{ role: "user", content: "你好" }] }),
   })
-  assert.equal(unknownModelResponse.status, 404)
-  const unknownModelBody = await unknownModelResponse.json()
-  assert.equal(unknownModelBody.error.code, "model_not_found")
-  assert.match(unknownModelBody.error.message, /deepseek-v4\.1-flash/u)
+  assert.equal(recorder.calls.length, 1)
+  assert.equal(JSON.parse(recorder.calls[0].requestInit.body).model, "no-such-model")
+  assert.equal(unknownModelResponse.status, 400)
+  assert.deepEqual(await unknownModelResponse.json(), { error: { message: "无效模型id" } })
 
   const unknownPathResponse = await loader.fetch("https://placeholder.invalid/v1/other", { method: "GET" })
   assert.equal(unknownPathResponse.status, 501)
@@ -815,8 +816,9 @@ test("models 接口只返回可用的 id，不带显示名", async () => {
   }
 })
 
-test("云端 HTTP 401 与响应体 code 401 都返回 401 sign_in_required", async () => {
-  const httpUnauthorized = createRecorder({ error: { message: "token 已过期" } }, 401)
+test("云端 HTTP 401 原样透传正文，登录失效证据时带 expired 头", async () => {
+  const httpPayload = { error: { message: "token 已过期" } }
+  const httpUnauthorized = createRecorder(httpPayload, 401)
   const httpHooks = await ShadowBotPlugin({}, { fetchImpl: httpUnauthorized.fetchImpl })
   const httpLoader = await httpHooks.auth.loader(async () => ({ access: "expired-token" }))
   const httpResponse = await httpLoader.fetch("https://placeholder.invalid/v1/chat/completions", {
@@ -824,7 +826,19 @@ test("云端 HTTP 401 与响应体 code 401 都返回 401 sign_in_required", asy
     body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "你好" }] }),
   })
   assert.equal(httpResponse.status, 401)
-  assert.equal((await httpResponse.json()).error.code, "sign_in_required")
+  assert.equal(httpResponse.headers.get("x-magpie-sign-in"), "expired")
+  assert.deepEqual(await httpResponse.json(), httpPayload)
+
+  const bareUnauthorized = createRecorder({ detail: "request rejected" }, 401)
+  const bareHooks = await ShadowBotPlugin({}, { fetchImpl: bareUnauthorized.fetchImpl })
+  const bareLoader = await bareHooks.auth.loader(async () => ({ access: "token-value" }))
+  const bareResponse = await bareLoader.fetch("https://placeholder.invalid/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "你好" }] }),
+  })
+  assert.equal(bareResponse.status, 401)
+  assert.equal(bareResponse.headers.get("x-magpie-sign-in"), null)
+  assert.deepEqual(await bareResponse.json(), { detail: "request rejected" })
 
   const bodyUnauthorized = createRecorder({ data: null, success: false, code: 401, msg: "未认证" })
   const bodyHooks = await ShadowBotPlugin({}, { fetchImpl: bodyUnauthorized.fetchImpl })
@@ -834,22 +848,76 @@ test("云端 HTTP 401 与响应体 code 401 都返回 401 sign_in_required", asy
     body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "你好" }] }),
   })
   assert.equal(bodyResponse.status, 401)
+  assert.equal(bodyResponse.headers.get("x-magpie-sign-in"), "expired")
   const bodyPayload = await bodyResponse.json()
   assert.equal(bodyPayload.error.code, "sign_in_required")
-  assert.match(bodyPayload.error.message, /未认证/u)
+  assert.equal(bodyPayload.error.message, "未认证")
 })
 
-test("HTTP 200 但 success 为 false 时按 503 upstream_error 返回并保留 msg", async () => {
+test("云端 HTTP 403 原样保留状态与正文，不写登录头", async () => {
+  const payload = { error: { message: "permission denied" } }
+  const recorder = createRecorder(payload, 403)
+  const cloudHooks = await ShadowBotPlugin({}, { fetchImpl: recorder.fetchImpl })
+  const loader = await cloudHooks.auth.loader(async () => ({ access: "token-value" }))
+  const response = await loader.fetch("https://placeholder.invalid/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "你好" }] }),
+  })
+  assert.equal(response.status, 403)
+  assert.equal(response.headers.get("x-magpie-sign-in"), null)
+  assert.deepEqual(await response.json(), payload)
+})
+
+test("云端 HTTP 5xx 原样保留状态与正文", async () => {
+  for (const status of [500, 502, 503, 504]) {
+    const payload = { error: { message: `upstream ${status}` } }
+    const recorder = createRecorder(payload, status)
+    const cloudHooks = await ShadowBotPlugin({}, { fetchImpl: recorder.fetchImpl })
+    const loader = await cloudHooks.auth.loader(async () => ({ access: "token-value" }))
+    const response = await loader.fetch("https://placeholder.invalid/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "你好" }] }),
+    })
+    assert.equal(response.status, status)
+    assert.deepEqual(await response.json(), payload)
+  }
+})
+
+test("HTTP 200 业务错误按语义映射：402 kept、429 保留 Retry-After、500 转 502", async () => {
+  const quotaRecorder = createRecorder({ success: false, code: 402, msg: "积分不足" })
+  const quotaHooks = await ShadowBotPlugin({}, { fetchImpl: quotaRecorder.fetchImpl })
+  const quotaLoader = await quotaHooks.auth.loader(async () => ({ access: "token-value" }))
+  const quotaResponse = await quotaLoader.fetch("https://placeholder.invalid/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "你好" }] }),
+  })
+  assert.equal(quotaResponse.status, 402)
+  assert.equal(quotaResponse.headers.get("x-magpie-sign-in"), "kept")
+  assert.match((await quotaResponse.json()).error.message, /积分不足/u)
+
+  const limitedRecorder = createRecorder({ success: false, code: 429, msg: "请求过于频繁" })
+  limitedRecorder.fetchImpl = async (requestUrl, requestInit) => {
+    limitedRecorder.calls.push({ requestUrl: String(requestUrl), requestInit })
+    return jsonResponse({ success: false, code: 429, msg: "请求过于频繁" }, 200, { "retry-after": "5" })
+  }
+  const limitedHooks = await ShadowBotPlugin({}, { fetchImpl: limitedRecorder.fetchImpl })
+  const limitedLoader = await limitedHooks.auth.loader(async () => ({ access: "token-value" }))
+  const limitedResponse = await limitedLoader.fetch("https://placeholder.invalid/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "你好" }] }),
+  })
+  assert.equal(limitedResponse.status, 429)
+  assert.equal(limitedResponse.headers.get("retry-after"), "5")
+  assert.match((await limitedResponse.json()).error.message, /请求过于频繁/u)
+
   const recorder = createRecorder({ success: false, code: 500, msg: "模型暂时不可用" })
   const cloudHooks = await ShadowBotPlugin({}, { fetchImpl: recorder.fetchImpl })
   const loader = await cloudHooks.auth.loader(async () => ({ access: "token-value" }))
-
   const response = await loader.fetch("https://placeholder.invalid/v1/chat/completions", {
     method: "POST",
     body: JSON.stringify({ model: "gpt-6-luna", messages: [{ role: "user", content: "你好" }] }),
   })
-
-  assert.equal(response.status, 503)
+  assert.equal(response.status, 502)
   const responseBody = await response.json()
   assert.equal(responseBody.error.code, "upstream_error")
   assert.match(responseBody.error.message, /模型暂时不可用/u)

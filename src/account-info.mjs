@@ -2,7 +2,6 @@ import { SHADOWBOT_BASE_URL, createTransport } from "./transport.mjs"
 
 export const SHADOWBOT_ACCOUNT_INFO_PATH = "/api/v1/user/info/rich"
 export const SHADOWBOT_CHAT_QUOTA_PATH = "/api/v1/ai/chat/config/query"
-const ACCOUNT_INFO_TIMEOUT_MS = 15_000
 
 const PLAN_DISPLAY_NAMES = new Map([["Startup Edition", "创业版"]])
 
@@ -36,15 +35,15 @@ function upstreamFailureOf(record) {
 }
 
 function failureReasonOf(error) {
-  return error?.code === "upstream_unavailable" || error?.code === "upstream_timeout" ? "network" : "upstream"
+  return error?.code === "upstream_unavailable" ? "network" : "upstream"
 }
 
-async function requestRecord(apiPath, { fetchImpl, token, signal, timeoutMs, method = "GET", body }) {
-  const transport = createTransport({ baseURL: SHADOWBOT_BASE_URL, fetchImpl, requestTimeoutMs: timeoutMs })
+async function requestRecord(apiPath, { fetchImpl, token, signal, method = "GET", body }) {
+  const transport = createTransport({ baseURL: SHADOWBOT_BASE_URL, fetchImpl })
   return transport.request(apiPath, { method, token, signal, body })
 }
 
-export async function fetchAccountProfile(token, { fetchImpl = fetch, signal, timeoutMs = ACCOUNT_INFO_TIMEOUT_MS } = {}) {
+export async function fetchAccountProfile(token, { fetchImpl = fetch, signal } = {}) {
   const accessToken = String(token ?? "").trim()
   if (!accessToken) return { ok: false, reason: "auth" }
 
@@ -54,7 +53,6 @@ export async function fetchAccountProfile(token, { fetchImpl = fetch, signal, ti
       fetchImpl,
       token: accessToken,
       signal,
-      timeoutMs,
     })
   } catch (error) {
     if (error?.name === "AbortError") throw error
@@ -84,8 +82,8 @@ export async function fetchAccountProfile(token, { fetchImpl = fetch, signal, ti
   }
 }
 
-export async function verifyShadowBotToken(token, { fetchImpl = fetch, signal, timeoutMs = ACCOUNT_INFO_TIMEOUT_MS } = {}) {
-  const profileResult = await fetchAccountProfile(token, { fetchImpl, signal, timeoutMs })
+export async function verifyShadowBotToken(token, { fetchImpl = fetch, signal } = {}) {
+  const profileResult = await fetchAccountProfile(token, { fetchImpl, signal })
   if (profileResult.ok) return { ok: true }
   if (profileResult.reason === "auth") {
     return { ok: false, retryable: false, message: "这个 token 无效或已过期，请在登录页重新登录后再试" }
@@ -97,7 +95,7 @@ export async function verifyShadowBotToken(token, { fetchImpl = fetch, signal, t
   }
 }
 
-export async function fetchChatQuota(token, { fetchImpl = fetch, signal, timeoutMs = ACCOUNT_INFO_TIMEOUT_MS, roleCode = "copilot" } = {}) {
+export async function fetchChatQuota(token, { fetchImpl = fetch, signal, roleCode = "copilot" } = {}) {
   const accessToken = String(token ?? "").trim()
   if (!accessToken) return { ok: false, reason: "auth" }
 
@@ -107,7 +105,6 @@ export async function fetchChatQuota(token, { fetchImpl = fetch, signal, timeout
       fetchImpl,
       token: accessToken,
       signal,
-      timeoutMs,
       method: "POST",
       body: { roleCode },
     })

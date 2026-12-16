@@ -60,7 +60,7 @@ function completionPayload(modelId, completion) {
   const message = { role: "assistant", content: completion.content }
   if (completion.reasoning) message.reasoning_content = completion.reasoning
   if (completion.toolCalls?.length) message.tool_calls = completion.toolCalls
-  return {
+  const payload = {
     id: `chatcmpl-${crypto.randomUUID()}`,
     object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
@@ -72,8 +72,10 @@ function completionPayload(modelId, completion) {
         finish_reason: completion.finishReason || (completion.toolCalls?.length ? "tool_calls" : "stop"),
       },
     ],
-    usage: usageOf(completion.usage),
   }
+  const usage = usageOf(completion.usage)
+  if (usage) payload.usage = usage
+  return payload
 }
 
 function streamPayload(modelId, completion) {
@@ -103,31 +105,29 @@ function streamPayload(modelId, completion) {
         finish_reason: completion.finishReason || (completion.toolCalls?.length ? "tool_calls" : "stop"),
       },
     ],
-    usage: usageOf(completion.usage),
   }
+  const usage = usageOf(completion.usage)
+  if (usage) finalChunk.usage = usage
   return `data: ${JSON.stringify(firstChunk)}\n\ndata: ${JSON.stringify(finalChunk)}\n\ndata: [DONE]\n\n`
 }
 
 function errorResponse(error) {
   if (error instanceof ShadowBotCloudError) {
-    if (error.code === CODES.signInRequired || error.status === 401 || error.status === 403) {
-      return signInRequired(error.message)
+    if (error.passthrough) {
+      const status = error.upstreamStatus || error.status
+      const headers = {}
+      if (error.contentType) headers["content-type"] = error.contentType
+      if (error.retryAfter) headers["retry-after"] = error.retryAfter
+      if (status === 402) headers["X-Magpie-Sign-In"] = "kept"
+      else if (status === 401 && error.signIn === "expired") headers["X-Magpie-Sign-In"] = "expired"
+      return new Response(error.rawBody ?? "", { status, headers })
     }
-    if (error.code === CODES.invalidRequest) return jsonError(400, error.message, CODES.invalidRequest)
-    if (error.code === CODES.modelNotFound) {
-      return jsonError(404, error.message, CODES.modelNotFound, "model_not_found")
-    }
-    if (error.status === 429) {
-      return jsonError(
-        429,
-        error.message,
-        CODES.upstreamError,
-        undefined,
-        error.retryAfter ? { "retry-after": error.retryAfter } : {},
-      )
-    }
-    if (error.status === 0 || error.status >= 500) return jsonError(503, error.message, CODES.upstreamError)
-    return jsonError(502, error.message, CODES.upstreamError)
+    const status = error.status >= 400 && error.status <= 599 ? error.status : 502
+    const headers = {}
+    if (status === 402) headers["X-Magpie-Sign-In"] = "kept"
+    else if (status === 401 && error.signIn === "expired") headers["X-Magpie-Sign-In"] = "expired"
+    if (status === 429 && error.retryAfter) headers["retry-after"] = error.retryAfter
+    return jsonError(status, error.message, error.code || CODES.upstreamError, undefined, headers)
   }
   return jsonError(502, String(error?.message || error), CODES.upstreamError)
 }
@@ -354,6 +354,7 @@ export const ShadowBotPlugin = async (_ctx = {}, options = {}) => {
   return {
     async config(providerConfig) {
       providerConfig.provider ??= {}
+      const PROVIDER_WEBSITE = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).magpie.providers.shadowbot.website
       const existingProvider =
         providerConfig.provider[PROVIDER] && typeof providerConfig.provider[PROVIDER] === "object"
           ? providerConfig.provider[PROVIDER]
@@ -364,6 +365,7 @@ export const ShadowBotPlugin = async (_ctx = {}, options = {}) => {
         npm: existingProvider.npm || PROVIDER_SDK,
         api: existingProvider.api || SHADOWBOT_BASE_URL,
         models: providerConfigModels(existingProvider.models),
+        website: existingProvider.website || PROVIDER_WEBSITE,
       }
     },
 
@@ -433,7 +435,6 @@ export const ShadowBotPlugin = async (_ctx = {}, options = {}) => {
           user: profile.name || profile.accountId,
           expiresAt: profile.expiresAt,
           until: profile.expiresAt,
-          renew: "off",
           signIn: "kept",
           windows: usageWindows,
         }
@@ -474,15 +475,7 @@ export const ShadowBotPlugin = async (_ctx = {}, options = {}) => {
             }
 
             const requestedModelId = String(parsedBody.model || DEFAULT_MODEL_ID)
-            const modelId = resolveModelId(requestedModelId)
-            if (!modelId) {
-              return jsonError(
-                404,
-                `ShadowBot 不支持模型：${requestedModelId}（可用：${MODEL_IDS.join("、")}）`,
-                CODES.modelNotFound,
-                "model_not_found",
-              )
-            }
+            const modelId = resolveModelId(requestedModelId) || requestedModelId
 
             const tokenState = await tokenFromAuth(getAuth)
             if (!tokenState.ok) return signInRequired(tokenState.error.message)

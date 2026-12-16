@@ -155,9 +155,7 @@ function modelEntry({
     id,
     name: name || id,
     api: { id, url: SHADOWBOT_BASE_URL, npm: PROVIDER_SDK },
-    status: "active",
     ...(Object.keys(variants).length > 0 ? { variants } : {}),
-    cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     limit: { context, output },
     modalities: { input: inputModalitiesOf({ image, video, pdf }), output: ["text"] },
     reasoning: supportsReasoning,
@@ -190,11 +188,6 @@ export function mergeModelRecord(defaultModel, userModel, modelId) {
     ...userModel,
     id: modelId,
     api: { ...defaultModel.api, ...userModel?.api },
-    cost: {
-      ...defaultModel.cost,
-      ...userModel?.cost,
-      cache: { ...defaultModel.cost.cache, ...userModel?.cost?.cache },
-    },
     limit: { ...defaultModel.limit, ...userModel?.limit },
     modalities: { ...defaultModel.modalities, ...userModel?.modalities },
     capabilities: {
