@@ -50,6 +50,21 @@ export function resolveShadowBotToken(auth, environment = process.env) {
   return { ok: false, error: signInRequiredError() }
 }
 
+export function resolveShadowBotTokenList(auth, environment = process.env) {
+  const tokens = []
+  const seen = new Set()
+  const add = (token, source) => {
+    if (!token || seen.has(token)) return
+    seen.add(token)
+    tokens.push({ token, source })
+  }
+  const authToken = tokenFieldOf(auth)
+  if (authToken) add(authToken, "auth")
+  const environmentToken = normalizeShadowBotToken(environment?.[SHADOWBOT_TOKEN_ENV])
+  if (environmentToken) add(environmentToken, "env")
+  return tokens
+}
+
 export function uniqueTokenList(tokenList) {
   const seenTokens = new Set()
   const tokens = []

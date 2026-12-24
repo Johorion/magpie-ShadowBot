@@ -6,6 +6,7 @@ import {
   isTokenShaped,
   normalizeShadowBotToken,
   resolveShadowBotToken,
+  resolveShadowBotTokenList,
 } from "../src/credential.mjs"
 
 test("normalizeShadowBotToken 去掉 Bearer 前缀、引号与空白", () => {
@@ -44,4 +45,26 @@ test("没有任何凭据时返回结构化 sign_in_required 并点名两个登�
   assert.match(missing.error.message, /从本机导入/u)
   assert.match(missing.error.message, new RegExp(SHADOWBOT_TOKEN_ENV, "u"))
   assert.equal(missing.error.message.includes("粘贴"), false)
+})
+
+test("resolveShadowBotTokenList 按 auth 优先、env 兜底返回去重后的账号池", () => {
+  const both = resolveShadowBotTokenList(
+    { access: "fake-auth-token" },
+    { [SHADOWBOT_TOKEN_ENV]: "fake-env-token" },
+  )
+  assert.deepEqual(both, [
+    { token: "fake-auth-token", source: "auth" },
+    { token: "fake-env-token", source: "env" },
+  ])
+
+  const deduped = resolveShadowBotTokenList(
+    { access: "fake-same-token" },
+    { [SHADOWBOT_TOKEN_ENV]: "fake-same-token" },
+  )
+  assert.deepEqual(deduped, [{ token: "fake-same-token", source: "auth" }])
+
+  assert.deepEqual(resolveShadowBotTokenList(undefined, {}), [])
+  assert.deepEqual(resolveShadowBotTokenList(undefined, { [SHADOWBOT_TOKEN_ENV]: "fake-env-token" }), [
+    { token: "fake-env-token", source: "env" },
+  ])
 })
