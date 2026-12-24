@@ -8,6 +8,7 @@ import {
   browserLogin,
 } from "./src/browser-login.mjs"
 import { resolveShadowBotToken } from "./src/credential.mjs"
+import { SIGN_IN_MESSAGE, resolveShadowBotTokenList } from "./src/credential.mjs"
 import { CODES, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
 import { LOCAL_IMPORT_HINT, importLocalCredentials } from "./src/local-import.mjs"
 import {
@@ -140,6 +141,24 @@ async function tokenFromAuth(getAuth) {
     auth = undefined
   }
   return resolveShadowBotToken(auth)
+}
+
+const QUOTA_OR_AUTH_STATUS = new Set([401, 402])
+
+function isSwitchableError(error) {
+  if (!(error instanceof ShadowBotCloudError)) return false
+  return QUOTA_OR_AUTH_STATUS.has(error.status)
+}
+
+async function buildAccountPool(getAuth) {
+  let auth
+  try {
+    auth = await getAuth()
+  } catch {
+    auth = undefined
+  }
+  const entries = resolveShadowBotTokenList(auth)
+  return entries.map((entry) => entry.token)
 }
 
 function refreshLabelOf(refreshAt) {
@@ -477,15 +496,17 @@ export const ShadowBotPlugin = async (_ctx = {}, options = {}) => {
             const requestedModelId = String(parsedBody.model || DEFAULT_MODEL_ID)
             const modelId = resolveModelId(requestedModelId) || requestedModelId
 
-            const tokenState = await tokenFromAuth(getAuth)
-            if (!tokenState.ok) return signInRequired(tokenState.error.message)
+            const accountPool = await buildAccountPool(getAuth)
+            if (accountPool.length === 0) return signInRequired(SIGN_IN_MESSAGE)
 
-            try {
-              const completion = await transport.chat({
+            let lastError
+            for (const token of accountPool) {
+              try {
+                const completion = await transport.chat({
                 model: modelId,
                 messages: parsedBody.messages,
                 input: parsedBody.input,
-                token: tokenState.token,
+                  token,
                 signal: init?.signal,
                 temperature: numericFieldOf(parsedBody.temperature),
                 tools: Array.isArray(parsedBody.tools) ? parsedBody.tools : undefined,
@@ -493,14 +514,21 @@ export const ShadowBotPlugin = async (_ctx = {}, options = {}) => {
                 maxTokens: maxTokensOf(parsedBody),
                 reasoningEffort: reasoningEffortOf(parsedBody),
               })
-              if (parsedBody.stream !== true) return Response.json(completionPayload(modelId, completion))
-              return new Response(streamPayload(modelId, completion), {
-                headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" },
-              })
-            } catch (error) {
-              if (error?.name === "AbortError") throw error
-              return errorResponse(error)
+                if (parsedBody.stream !== true)
+                  return Response.json(completionPayload(modelId, completion))
+                return new Response(streamPayload(modelId, completion), {
+                  headers: {
+                    "content-type": "text/event-stream; charset=utf-8",
+                    "cache-control": "no-cache",
+                  },
+                })
+              } catch (error) {
+                if (error?.name === "AbortError") throw error
+                lastError = error
+                if (!isSwitchableError(error)) return errorResponse(error)
+              }
             }
+            return errorResponse(lastError)
           },
         }
       },

@@ -971,3 +971,53 @@ test("provider.models 返回静态目录", async () => {
     "deepseek-v4.1-flash-1017-magic",
   ])
 })
+
+test("当前账号额度耗尽（402）时自动切换到同池有额度的账号", async () => {
+  const originalToken = process.env[SHADOWBOT_TOKEN_ENV]
+  process.env[SHADOWBOT_TOKEN_ENV] = "fake-env-token"
+  try {
+    const seenTokens = []
+    const fetchImpl = async (requestUrl, requestInit) => {
+      const authorization = new Headers(requestInit?.headers).get("authorization") || ""
+      const token = authorization.replace(/^Bearer\s+/u, "")
+      seenTokens.push(token)
+      if (token === "fake-auth-token") {
+        return jsonResponse({ success: false, code: 402, msg: "积分不足" })
+      }
+      return jsonResponse(completionsPayload("deepseek-v4.1-flash"))
+    }
+    const cloudHooks = await ShadowBotPlugin({}, { fetchImpl })
+    const loader = await cloudHooks.auth.loader(async () => ({ access: "fake-auth-token" }))
+    const response = await loader.fetch("https://placeholder.invalid/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "你好" }] }),
+    })
+    assert.equal(response.status, 200)
+    assert.deepEqual(seenTokens, ["fake-auth-token", "fake-env-token"])
+    const body = await response.json()
+    assert.equal(body.choices[0].message.content, "云端回答")
+  } finally {
+    if (originalToken === undefined) delete process.env[SHADOWBOT_TOKEN_ENV]
+    else process.env[SHADOWBOT_TOKEN_ENV] = originalToken
+  }
+})
+
+test("所有账号都额度耗尽时返回最后一个 402 错误", async () => {
+  const originalToken = process.env[SHADOWBOT_TOKEN_ENV]
+  process.env[SHADOWBOT_TOKEN_ENV] = "fake-env-token"
+  try {
+    const fetchImpl = async () => jsonResponse({ success: false, code: 402, msg: "积分不足" })
+    const cloudHooks = await ShadowBotPlugin({}, { fetchImpl })
+    const loader = await cloudHooks.auth.loader(async () => ({ access: "fake-auth-token" }))
+    const response = await loader.fetch("https://placeholder.invalid/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "你好" }] }),
+    })
+    assert.equal(response.status, 402)
+    const body = await response.json()
+    assert.match(body.error.message, /积分不足/u)
+  } finally {
+    if (originalToken === undefined) delete process.env[SHADOWBOT_TOKEN_ENV]
+    else process.env[SHADOWBOT_TOKEN_ENV] = originalToken
+  }
+})
